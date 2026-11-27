@@ -45,8 +45,26 @@ MoviePilot V2 插件。从动漫花园给追更名单补磁力，提交到 Movie
 
 公网好友要播时，把插件详情页里的 nginx 片段加到 Emby 的公网反代，不要加到局域网入口。AV 库的 strm 由 mp-115 的「115 AV刮削」生成，不在这次改写范围内，需要在那边改播放地址或另行重新生成。
 
+## 独立容器模式（`standalone` 分支）
+
+支持脱离 MoviePilot 插件进程，以独立轻量 Docker 容器（`anime115:latest`）常驻运行，核心特性：
+
+- **秒级订阅响应**：每 15 秒轮询 MoviePilot `/api/v1/subscribe/`（并支持 `POST /webhook/mp` 0ms 唤醒），发现新动漫订阅后自动清空非空 `sites`（防 MP 重复下载），仅针对新增番剧立即检索提交离线并进入 60 秒高频整理窗口。
+- **多源并发防单点**：并发检索 **AnimeGarden JSON API** + **蜜柑计划 Mikan RSS** + **Nyaa RSS** + **AcgnX RSS** + **动漫花园 DMHY RSS**，按 40 位十六进制 InfoHash 归一化去重合并，内置单源连续失败 2 次自动熔断 300 秒。
+- **AV 同款 `.strm` 与直链跳转**：默认写出与 `av115scraper` 完全一致的 `Av115Scraper/redirect` 地址模板（兼容 MediaWarp `http_strm`），同时内置 `/redirect` 端点（保留空 `User-Agent` 签名 + `(pickcode, ua)` 600 秒缓存）。
+- **无损迁移**：`python -m standalone migrate --mp-db /path/to/user.db` 一键将原 MP 插件里的 `tasks`、`seen`、`history` 无损导入独立 WAL SQLite（`/data/anime115.db`）。
+
+```bash
+docker build -t anime115:latest .
+docker run -d --name anime115 --restart unless-stopped \
+  -p 8095:8095 \
+  -v /mnt/user/appdata/anime115/data:/data \
+  -v /mnt/user/media:/media \
+  anime115:latest
+```
+
 ## 测试
 
 ```powershell
-python -m unittest tests.test_anime115 -v
+python -m unittest discover -s tests
 ```

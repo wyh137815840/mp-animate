@@ -1,0 +1,570 @@
+"""独立轻量容器主调度与任务执行引擎（核心原则：快速响应）。"""
+
+from __future__ import annotations
+
+import json
+import logging
+import sys
+import threading
+import time
+from datetime import datetime
+from pathlib import Path
+
+_PLUGIN_ROOT = Path(__file__).resolve().parents[1] / "plugins.v2" / "anime115"
+if "anime115" not in sys.modules:
+    import types
+
+    _pkg = types.ModuleType("anime115")
+    _pkg.__path__ = [str(_PLUGIN_ROOT)]
+    _pkg.__package__ = "anime115"
+    sys.modules["anime115"] = _pkg
+
+import anime115.anime_jobs as anime_jobs  # noqa: E402
+from anime115.anime_dmhy import SearchOptions  # noqa: E402
+from anime115.anime_jobs import (  # noqa: E402
+    JobConfig,
+    JobStopped,
+    new_task,
+    run_daily,
+    run_flatten,
+    run_organize,
+    run_split,
+    run_strm,
+)
+from anime115.anime_names import Show  # noqa: E402
+from anime115.anime_pan import CookieSession  # noqa: E402
+from anime115.anime_progress import advance, format_progress, format_state  # noqa: E402
+
+from .config import ServiceConfig
+from .emby import EmbyClient
+from .mp_watcher import MoviePilotClient, SubscriptionWatcher
+from .play import Direct115Resolver, build_play_url, choose_strm_template
+from .sources import MultiSourceAggregator
+from .store import StateStore
+from .subtitles import SubtitleBackfiller, needs_external_subtitle
+from .tmdb import StandaloneTmdb
+
+log = logging.getLogger("anime115.runner")
+
+_SUB_DOWNLOAD_UA = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+)
+
+
+class AnimeService:
+    """常驻轻量服务：
+    - 每 15s 增量轮询 MoviePilot 订阅（同时支持 Webhook 0ms 唤醒），发现新增番剧立即定向搜片离线；
+    - 新提交离线后自动开启 15 分钟高频整理窗口（每 60s 检查一次 115 完成状态，秒级落地 .strm 并刷 Emby）；
+    - 多站点并发搜索（AnimeGarden + Mikan + Nyaa + AcgnX + DMHY）；
+    - .strm 写入模板与 AV 仓库（Av115Scraper/redirect）保持 100% 一致，同时本容器自带 /redirect 直链签名能力。
+    """
+
+    def __init__(self, config: ServiceConfig):
+        self.cfg = config
+        self.store = StateStore(config.db_path)
+        self.cancel = threading.Event()
+        self.wake_watch = threading.Event()
+        self.wake_organize = threading.Event()
+        self._job_lock = threading.Lock()
+        self._turbo_until = 0.0
+        self._progress: dict = self.store.get_kv("progress") or {}
+        self._known_sub_keys: set[str] | None = None
+        self._threads: list[threading.Thread] = []
+
+        self.mp = MoviePilotClient(config.mp_url, config.mp_api_key)
+        self.tmdb = StandaloneTmdb(config.tmdb_api_key, config.tmdb_domain, config.proxy_host, store=self.store)
+        self.watcher = SubscriptionWatcher(
+            self.mp,
+            genres_of=self.tmdb.genre_ids,
+            aliases_of=self.tmdb.aliases_of,
+            clear_sites=config.clear_mp_sites,
+        )
+        self.sources = MultiSourceAggregator(config.sources, proxy=config.proxy_host)
+        self.emby = EmbyClient(config.emby_host, config.emby_api_key)
+        self.resolver = Direct115Resolver(config.cookie_115)
+        self.subtitles = SubtitleBackfiller(proxy=config.proxy_host)
+        self._patch_subtitle_direct_url()
+
+    def _patch_subtitle_direct_url(self) -> None:
+        """本容器已经有 115 Cookie，下载外挂字幕优先直接签 115 直链拉取，省去经外部 HTTP 跳转回环。"""
+        original_sub_url = anime_jobs._subtitle_url
+        cookie = self.cfg.cookie_115
+
+        def direct_or_lan(job_cfg: JobConfig, pickcode: str, filename: str) -> str:
+            if cookie and "UID=" in cookie and pickcode:
+                try:
+                    from p115client import P115Client
+
+                    client = getattr(self, "_sub_p115", None)
+                    if client is None:
+                        client = P115Client(cookie, app="android")
+                        self._sub_p115 = client
+                    signed = str(client.download_url(pickcode.strip().lower(), user_agent=_SUB_DOWNLOAD_UA, app="android"))
+                    if signed:
+                        return signed
+                except Exception as exc:
+                    log.debug("字幕直签回退 LAN 跳转：%s", exc)
+            return original_sub_url(job_cfg, pickcode, filename)
+
+        anime_jobs._subtitle_url = direct_or_lan
+
+    def start_background_loops(self) -> None:
+        saved_keys = self.store.get_kv("known_sub_keys")
+        if isinstance(saved_keys, list):
+            self._known_sub_keys = set(str(x) for x in saved_keys)
+
+        for name, target in (
+            ("anime115-sub-watch", self._sub_watch_loop),
+            ("anime115-organize-loop", self._organize_loop),
+            ("anime115-daily-loop", self._daily_cron_loop),
+        ):
+            t = threading.Thread(target=target, name=name, daemon=True)
+            t.start()
+            self._threads.append(t)
+        log.info(
+            "Anime115 独立服务已启动：订阅轮询=%ds，高频整理=%ds，空闲整理=%ds，多源=%s",
+            self.cfg.sub_poll_seconds,
+            self.cfg.fast_organize_seconds,
+            self.cfg.idle_organize_seconds,
+            ",".join(self.cfg.sources),
+        )
+
+    def stop(self) -> None:
+        self.cancel.set()
+        self.wake_watch.set()
+        self.wake_organize.set()
+        self.mp.close()
+        self.tmdb.close()
+        self.sources.close()
+        self.subtitles.close()
+
+    def trigger_webhook(self) -> None:
+        """收到 MP Webhook 时 0ms 唤醒订阅增量检查。"""
+        self.wake_watch.set()
+
+    def _build_job_config(self, season_caps: dict | None = None, max_submit: int | None = None) -> JobConfig:
+        prefer = [s.strip() for s in self.cfg.fansub_prefer.split(",") if s.strip()]
+        roots = [
+            line.strip()
+            for line in self.cfg.flatten_roots.splitlines()
+            if line.strip() and not line.strip().startswith("#")
+        ]
+        # 与 AV 仓库一致：按 strm_use_lan 选择写入模板，strm_for 固定传 public 让 anime_jobs 直接使用该模板
+        chosen_template = choose_strm_template(self.cfg.play_base, self.cfg.play_base_lan, self.cfg.strm_use_lan)
+        return JobConfig(
+            dry_run=self.cfg.dry_run,
+            storage="cookie",
+            offline_root=self.cfg.offline_dir,
+            mount_prefix=self.cfg.mount_prefix,
+            library_root=self.cfg.library_root,
+            flatten_roots=roots,
+            flatten_apply=self.cfg.flatten_apply,
+            flatten_max_moves=self.cfg.flatten_max_moves,
+            search=SearchOptions(
+                resolution=self.cfg.resolution,
+                require_sub=self.cfg.require_sub,
+                allow_batch=self.cfg.allow_batch,
+                lookback_hours=self.cfg.lookback_hours,
+                min_episode_mb=self.cfg.min_episode_mb,
+                max_episode_gb=self.cfg.max_episode_gb,
+                max_pack_gb=self.cfg.max_pack_gb,
+                fansub_prefer=prefer,
+            ),
+            offline_gap_seconds=self.cfg.offline_gap_seconds,
+            max_submit_per_run=max_submit or self.cfg.max_submit_per_run,
+            move_gap_seconds=self.cfg.move_gap_seconds,
+            min_episode_mb=self.cfg.min_episode_mb,
+            strm_root=self.cfg.strm_root,
+            play_base=chosen_template,
+            play_base_lan=self.cfg.play_base_lan,
+            strm_for="public",
+            public_hosts=self.cfg.public_hosts,
+            skip_owned=self.cfg.skip_owned,
+            subtitle_enabled=self.cfg.subtitle_enabled,
+            season_caps=season_caps or {},
+        )
+
+    def _session(self) -> CookieSession:
+        return CookieSession(self.cfg.cookie_115, self.cancel)
+
+    def _report(self, patch: dict) -> None:
+        self._progress = advance(self._progress, patch)
+        try:
+            self.store.set_kv("progress", self._progress)
+        except Exception:
+            pass
+
+    def _write_last_run_file(self, summary: dict) -> None:
+        try:
+            out = Path(self.cfg.data_dir) / "last-run.json"
+            out.parent.mkdir(parents=True, exist_ok=True)
+            out.write_text(json.dumps(summary, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        except Exception:
+            pass
+
+    def _run_guarded(self, kind: str, fn, wait_lock: bool = False) -> dict:
+        acquired = self._job_lock.acquire(blocking=wait_lock, timeout=30 if wait_lock else -1) if wait_lock else self._job_lock.acquire(blocking=False)
+        if not acquired:
+            return {"ok": False, "error": "已有任务在运行", "job": kind}
+        started_wall = time.time()
+        try:
+            log.info("任务 [%s] 开始", kind)
+            payload = fn()
+            payload["job"] = kind
+            payload["finished_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            payload["elapsed_s"] = round(time.time() - started_wall, 2)
+            self._report({"job": kind, "phase": "done" if payload.get("ok") else "failed", "dry_run": bool(payload.get("dry_run", self.cfg.dry_run))})
+            summary = self.store.record_run(payload)
+            summary["elapsed_s"] = payload["elapsed_s"]
+            self._write_last_run_file(summary)
+            log.info("任务 [%s] 完成（耗时 %.1fs）：ok=%s", kind, payload["elapsed_s"], payload.get("ok"))
+            return payload
+        except JobStopped:
+            self._report({"job": kind, "phase": "failed", "dry_run": self.cfg.dry_run, "result": "已停止"})
+            payload = {"ok": False, "job": kind, "error": "已停止", "finished_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S")}
+            summary = self.store.record_run(payload)
+            self._write_last_run_file(summary)
+            return payload
+        except Exception as exc:
+            log.exception("任务 [%s] 异常：%s", kind, exc)
+            self._report({"job": kind, "phase": "failed", "dry_run": self.cfg.dry_run, "result": "失败"})
+            payload = {"ok": False, "job": kind, "error": str(exc), "finished_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S")}
+            summary = self.store.record_run(payload)
+            self._write_last_run_file(summary)
+            return payload
+        finally:
+            self._job_lock.release()
+
+    def run_shows_now(self, shows: list[Show], season_caps: dict, trigger: str = "daily", skipped_notes: list[dict] | None = None) -> dict:
+        """针对给定番剧列表立刻执行多源并发搜片 + 115 离线提交。"""
+        def _exec() -> dict:
+            if not shows:
+                return {"ok": True, "dry_run": self.cfg.dry_run, "picks": [], "submitted": [], "notes": skipped_notes or [], "trigger": trigger}
+            seen = self.store.load_seen()
+            moment = datetime.now().astimezone()
+            job_cfg = self._build_job_config(season_caps=season_caps)
+            job_cfg.search.bounds_of = self.tmdb.bounds_factory(moment)
+            session = self._session()
+            try:
+                result = run_daily(
+                    shows,
+                    session,
+                    lambda s: self.sources.search_show(s, cancel=self.cancel),
+                    seen,
+                    moment,
+                    job_cfg,
+                    report=self._report,
+                    owned_session=session,
+                    fallback_session=None,
+                )
+            finally:
+                session.close()
+            result["trigger"] = trigger
+            result["anime_count"] = len(shows)
+            if skipped_notes:
+                result["notes"] = skipped_notes + (result.get("notes") or [])
+            persist = result.pop("persist", False)
+            submitted = result.get("submitted") or []
+            if not result.get("dry_run") and (result.get("ok") or persist):
+                self.store.save_seen(seen)
+                if submitted:
+                    new_tasks = [new_task(row, result.get("inbox") or "", moment) for row in submitted]
+                    self.store.save_tasks(new_tasks)
+                    # 有新离线任务提交！立即开启高频整理加速窗口并唤醒整理线程
+                    self._turbo_until = time.monotonic() + self.cfg.fast_organize_window_seconds
+                    self.wake_organize.set()
+            return result
+
+        return self._run_guarded("daily", _exec, wait_lock=(trigger == "new_subscribe"))
+
+    def execute_daily(self, trigger: str = "manual") -> dict:
+        shows, skipped, caps, raw_rows = self.watcher.load_all(self.cfg.watchlist, self.cfg.season_cap_overrides)
+        if raw_rows:
+            from .mp_watcher import sub_key
+
+            self._known_sub_keys = {sub_key(r) for r in raw_rows}
+            self.store.set_kv("known_sub_keys", sorted(self._known_sub_keys))
+        return self.run_shows_now(shows, caps, trigger=trigger, skipped_notes=skipped)
+
+    def execute_organize(self) -> dict:
+        def _exec() -> dict:
+            tasks = self.store.load_tasks(active_only=False)
+            seen = self.store.load_seen()
+            _, _, caps, _ = self.watcher.load_all(self.cfg.watchlist, self.cfg.season_cap_overrides)
+            job_cfg = self._build_job_config(season_caps=caps)
+            session = self._session()
+            try:
+                result = run_organize(tasks, session, job_cfg, report=self._report, seen=seen)
+            finally:
+                session.close()
+            changed = result.pop("seen_changed", False)
+            persist = result.pop("persist", False)
+            if not result.get("dry_run") and (result.get("ok") or persist):
+                self.store.save_tasks(tasks)
+                if changed:
+                    self.store.save_seen(seen)
+            moves = result.get("moves") or []
+            wrote = any(
+                isinstance(m, dict) and m.get("action") in {"move", "strm"} and not m.get("error") and not m.get("strm_error")
+                for m in moves
+            )
+            if self.cfg.subtitle_enabled and not result.get("dry_run") and moves:
+                sub_hits = self._backfill_new_strms(moves)
+                if sub_hits:
+                    result["subtitles_backfilled"] = sub_hits
+                    wrote = True
+            self._handle_emby(result, wrote)
+            # 若整理期间有新订阅等待锁，整理一结束立即 0ms 唤醒订阅监控线程补搜
+            self.wake_watch.set()
+            return result
+
+        return self._run_guarded("organize", _exec)
+
+    def _alias_lookup(self, show_name: str) -> list[str]:
+        """从 MP 订阅与 TMDB 缓存中提取番剧别名，提升外挂字幕匹配率。"""
+        try:
+            shows, _, _, _ = self.watcher.load_all(self.cfg.watchlist, self.cfg.season_cap_overrides)
+            for s in shows:
+                if s.keyword == show_name or show_name in s.aliases:
+                    if s.aliases:
+                        return list(s.aliases)
+                    if s.tmdb_id:
+                        return self.tmdb.aliases_of(s)
+        except Exception:
+            pass
+        return []
+
+    def _backfill_new_strms(self, moves: list[dict]) -> int:
+        """为本轮整理新落盘且缺少内嵌/115字幕的纯生肉 .strm 自动补全外挂中文字幕。"""
+        candidates: list[Path] = []
+        for m in moves:
+            if not isinstance(m, dict):
+                continue
+            if m.get("strm"):
+                candidates.append(Path(str(m["strm"])))
+            for it in m.get("items") or []:
+                if isinstance(it, dict) and it.get("strm"):
+                    candidates.append(Path(str(it["strm"])))
+        hits = 0
+        for p in candidates:
+            if not p.is_file() or not needs_external_subtitle(p):
+                continue
+            show_name = p.parent.parent.name.split(" (")[0].strip() if p.parent.name.lower().startswith("season") else p.parent.name
+            res = self.subtitles.backfill_path(p, aliases=tuple(self._alias_lookup(show_name)))
+            if res.get("action") == "written":
+                hits += 1
+        return hits
+
+    def execute_subtitles(self, root: str = "", force: bool = False, limit: int = 200) -> dict:
+        """扫描本地 strm 目录，为缺少中文字幕的生肉/BDRip 批量补全外挂字幕并刷新 Emby。"""
+        def _exec() -> dict:
+            result = self.subtitles.backfill_root(
+                self.cfg.strm_root,
+                root_subpath=root,
+                alias_lookup=self._alias_lookup,
+                dry_run=self.cfg.dry_run,
+                force=force,
+                limit=limit,
+            )
+            wrote = not result.get("dry_run") and int(result.get("written") or 0) > 0
+            self._handle_emby(result, wrote)
+            return result
+
+        return self._run_guarded("subtitles", _exec)
+
+    def execute_flatten(self) -> dict:
+        def _exec() -> dict:
+            session = self._session()
+            try:
+                return run_flatten(session, self._build_job_config(), report=self._report)
+            finally:
+                session.close()
+
+        return self._run_guarded("flatten", _exec)
+
+    def execute_strm(self, root: str = "") -> dict:
+        def _exec() -> dict:
+            session = self._session()
+            try:
+                result = run_strm(session, self._build_job_config(), root, report=self._report)
+            finally:
+                session.close()
+            wrote = not result.get("dry_run") and int(result.get("written") or 0) > 0
+            self._handle_emby(result, wrote)
+            return result
+
+        return self._run_guarded("strm", _exec)
+
+    def execute_split(self, root: str = "") -> dict:
+        def _exec() -> dict:
+            _, _, caps, _ = self.watcher.load_all(self.cfg.watchlist, self.cfg.season_cap_overrides)
+            session = self._session()
+            try:
+                result = run_split(session, self._build_job_config(season_caps=caps), root, report=self._report)
+            finally:
+                session.close()
+            wrote = not result.get("dry_run") and int(result.get("moved") or 0) > 0
+            self._handle_emby(result, wrote)
+            return result
+
+        return self._run_guarded("split", _exec)
+
+    def check_subscriptions_once(self) -> dict:
+        """检查一次 MP 订阅增量；若有新动漫订阅，立即只搜新番并触发加速整理。"""
+        try:
+            new_shows, current_keys, caps = self.watcher.detect_new_anime(
+                self._known_sub_keys,
+                watchlist=self.cfg.watchlist,
+                cap_overrides=self.cfg.season_cap_overrides,
+            )
+        except Exception as exc:
+            log.warning("轮询 MoviePilot 订阅失败：%s", exc)
+            return {"ok": False, "error": str(exc)}
+
+        first_init = self._known_sub_keys is None
+        if first_init:
+            self._known_sub_keys = current_keys
+            self.store.set_kv("known_sub_keys", sorted(current_keys))
+            log.info("已建立 MoviePilot 订阅基线，共 %d 条订阅", len(current_keys))
+            return {"ok": True, "initialized": True, "total_subscriptions": len(current_keys), "new_anime": []}
+
+        if not new_shows:
+            self._known_sub_keys = current_keys
+            self.store.set_kv("known_sub_keys", sorted(current_keys))
+            return {"ok": True, "total_subscriptions": len(current_keys), "new_anime": []}
+
+        # 同剧同季去重（例如 MP 同时添加了 S0/S1 映射到同一季）
+        deduped: list[Show] = []
+        seen_pair: set[tuple[str, int]] = set()
+        for s in new_shows:
+            pair = (s.keyword, int(s.season or 1))
+            if pair not in seen_pair:
+                seen_pair.add(pair)
+                deduped.append(s)
+
+        names = [f"{s.keyword} (S{s.season or 1:02d})" for s in deduped]
+        log.info("检测到新动漫订阅 %s，立即启动极速搜片！", ", ".join(names))
+        res = self.run_shows_now(deduped, caps, trigger="new_subscribe")
+        if not res.get("ok") and res.get("error") == "已有任务在运行":
+            # 不提前推进 _known_sub_keys，等正在运行的整理释放锁后立即自动重试，绝不漏单
+            log.info("当前有任务占用锁，新订阅 %s 保留待重试（整理完成后自动 0ms 唤醒）", ", ".join(names))
+            return {"ok": False, "deferred": True, "new_anime": names, "run": res}
+
+        self._known_sub_keys = current_keys
+        self.store.set_kv("known_sub_keys", sorted(current_keys))
+        return {"ok": True, "new_anime": names, "run": res}
+
+    def _handle_emby(self, payload: dict, wrote: bool) -> None:
+        if payload.get("dry_run") or not self.cfg.refresh_emby or not wrote:
+            return
+        payload["emby"] = self.emby.refresh_library(self.cfg.emby_library)
+        log.info("Emby：%s", payload["emby"])
+        paths = []
+        for item in payload.get("moves") or []:
+            if not isinstance(item, dict) or item.get("action") not in {"move", "strm"} or item.get("error"):
+                continue
+            if item.get("strm"):
+                paths.append(str(item["strm"]))
+            for ep in item.get("episodes") or []:
+                if isinstance(ep, dict) and not ep.get("error") and ep.get("strm"):
+                    paths.append(str(ep["strm"]))
+        if paths:
+            self.emby.start_prewarm(self.cfg.emby_library, paths, cancel=self.cancel)
+
+    def _sub_watch_loop(self) -> None:
+        while not self.cancel.is_set():
+            self.check_subscriptions_once()
+            self.wake_watch.wait(self.cfg.sub_poll_seconds)
+            self.wake_watch.clear()
+
+    def _organize_loop(self) -> None:
+        # 启动后如果已有待整理积压任务，5 秒后先跑一轮
+        if self.store.pending_task_count() > 0:
+            if not self.cancel.wait(5):
+                self.execute_organize()
+        while not self.cancel.is_set():
+            now = time.monotonic()
+            pending = self.store.pending_task_count()
+            if now < self._turbo_until and pending > 0:
+                wait_s = self.cfg.fast_organize_seconds
+            elif pending > 0:
+                wait_s = min(300, self.cfg.idle_organize_seconds)
+            else:
+                wait_s = self.cfg.idle_organize_seconds
+            self.wake_organize.wait(wait_s)
+            self.wake_organize.clear()
+            if self.cancel.is_set():
+                break
+            if self.store.pending_task_count() > 0 or time.monotonic() < self._turbo_until:
+                self.execute_organize()
+
+    def _daily_cron_loop(self) -> None:
+        """轻量内置定时检查（不引入重量级外部依赖，支持标准 minute hour * * *）。"""
+        last_fired_minute = ""
+        while not self.cancel.is_set():
+            if self.cancel.wait(20):
+                break
+            if not self.cfg.daily_cron:
+                continue
+            now = datetime.now()
+            stamp = now.strftime("%Y-%m-%d %H:%M")
+            if stamp == last_fired_minute:
+                continue
+            if _cron_matches(self.cfg.daily_cron, now):
+                last_fired_minute = stamp
+                self.execute_daily(trigger="cron")
+
+    def status_snapshot(self) -> dict:
+        last_run = self.store.get_kv("last_run") or {}
+        snap = self._progress or {}
+        return {
+            "ok": True,
+            "service": "anime115-standalone",
+            "state": snap.get("state") or format_state(snap),
+            "progress": snap.get("progress") or format_progress(snap),
+            "turbo_active": time.monotonic() < self._turbo_until,
+            "known_subscriptions": len(self._known_sub_keys) if self._known_sub_keys is not None else 0,
+            "task_counts": self.store.task_counts(),
+            "pending_tasks": self.store.pending_task_count(),
+            "sources": self.sources.breaker.snapshot(),
+            "strm_template": choose_strm_template(self.cfg.play_base, self.cfg.play_base_lan, self.cfg.strm_use_lan),
+            "last_run": last_run,
+            "recent_runs": self.store.recent_runs(10),
+        }
+
+
+def _cron_field_matches(expr: str, value: int) -> bool:
+    expr = expr.strip()
+    if expr == "*":
+        return True
+    for part in expr.split(","):
+        part = part.strip()
+        if part.startswith("*/") and part[2:].isdigit():
+            step = int(part[2:])
+            if step > 0 and value % step == 0:
+                return True
+        elif "-" in part:
+            lo, _, hi = part.partition("-")
+            if lo.isdigit() and hi.isdigit() and int(lo) <= value <= int(hi):
+                return True
+        elif part.isdigit() and int(part) == value:
+            return True
+    return False
+
+
+def _cron_matches(cron_text: str, dt: datetime) -> bool:
+    parts = (cron_text or "").split()
+    if len(parts) != 5:
+        return False
+    minute, hour, dom, month, dow = parts
+    # Python weekday: Mon=0..Sun=6; cron: Sun=0 or 7, Mon=1..Sat=6
+    cron_dow = (dt.weekday() + 1) % 7
+    dow_ok = _cron_field_matches(dow, cron_dow) or (cron_dow == 0 and _cron_field_matches(dow, 7))
+    return (
+        _cron_field_matches(minute, dt.minute)
+        and _cron_field_matches(hour, dt.hour)
+        and _cron_field_matches(dom, dt.day)
+        and _cron_field_matches(month, dt.month)
+        and dow_ok
+    )
