@@ -399,6 +399,43 @@ class ParsingSubsFlattenAndSecurityTest(unittest.TestCase):
         self.assertEqual(len(res["items"]), 1)
         self.assertEqual(res["items"][0]["pack_episodes"], 2)
 
+    def test_chinese_bracket_episode_and_mp4_suffix_not_parsed_as_e4(self):
+        from anime115.anime_dmhy import _head_episode
+        from anime115.anime_names import parse_episode
+
+        self.assertEqual(parse_episode("【百武装战记】Hundred【02】【GB】1080P【MP4】"), (1, 2))
+        self.assertEqual(_head_episode("【百武装战记】Hundred【GB】1080P【MP4】"), 0)
+        self.assertEqual(_head_episode("某番剧 x264"), 0)
+        self.assertEqual(_head_episode("于是10年后我成为了传说04"), 4)
+
+    def test_special_season_zero_subscription_is_skipped(self):
+        from anime115.anime_subscribe import classify_subscription
+
+        row = {"id": 214, "name": "百武装战记", "type": "电视剧", "season": 0, "tmdbid": 66109, "state": "N", "genre_ids": [16]}
+        show, reason = classify_subscription(row)
+        self.assertIsNone(show)
+        self.assertEqual(reason, "特典季")
+
+    def test_select_one_drops_redundant_packs_when_singles_complete(self):
+        from datetime import datetime, timezone
+        from anime115.anime_dmhy import SearchOptions, Torrent, select_one
+        from anime115.anime_names import Show
+
+        show = Show(keyword="百武装战记", aliases=["Hundred"], season=1)
+        now = datetime(2026, 11, 28, tzinfo=timezone.utc)
+        torrents = [
+            Torrent(f"百武装战记 Hundred - {ep:02d} [1080p][GB][MKV]", f"{ep:040x}", f"magnet:?xt=urn:btih:{ep:040x}", 500_000_000, now)
+            for ep in range(1, 13)
+        ]
+        torrents.append(Torrent("【极影字幕社】 ★ 百武装战记 01-12 GB 1080P BDRIP MP4", "a" * 40, "magnet:?xt=urn:btih:" + "a" * 40, 5_000_000_000, now))
+        torrents.append(Torrent("[ANK-Raws] 百武装战记 Hundred (BDrip 1920x1080 HEVC FLAC)", "b" * 40, "magnet:?xt=urn:btih:" + "b" * 40, 20_000_000_000, now))
+        picks, notes = select_one(show, torrents, SearchOptions(allow_batch=True, require_sub=False), now)
+        # 12 集单集已齐，不应再提交 01-12 区间包和无集号 BDrip 全集包
+        self.assertEqual(len(picks), 12)
+        self.assertTrue(all(not p.pack for p in picks))
+        self.assertTrue(any("跳过整包" in n["reason"] for n in notes))
+        self.assertTrue(any("跳过全集包" in n["reason"] for n in notes))
+
 
 if __name__ == "__main__":
     unittest.main()

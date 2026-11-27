@@ -308,7 +308,26 @@ def select_one(
         current = best.get((season, episode))
         if current is None or _better(pick, current):
             best[(season, episode)] = pick
-    return [*list(best.values()), *list(packs.values())], notes
+    kept_packs: list[Pick] = []
+    # 先过滤掉已被单集完整覆盖的区间整包（如 01-12 全部单集都已命中时，不再白花配额下整包）
+    range_seasons: set[int] = set()
+    for pick in packs.values():
+        if pick.pack and pick.pack != (0, 0):
+            first, second = pick.pack
+            if all((pick.season, ep) in best for ep in range(first, second + 1)):
+                notes.append({"show": show.keyword, "title": pick.torrent.title, "reason": "单集已齐，跳过整包"})
+                continue
+            range_seasons.add(pick.season)
+            kept_packs.append(pick)
+    # 无集号整季包（pack=(0, 0)）：同季已有区间整包或已有 ≥6 集单集时跳过，避免一季下多遍
+    for pick in packs.values():
+        if pick.pack == (0, 0):
+            season_singles = sum(1 for (s, _e) in best if s == pick.season)
+            if pick.season in range_seasons or season_singles >= 6:
+                notes.append({"show": show.keyword, "title": pick.torrent.title, "reason": "已有单集或区间包，跳过全集包"})
+                continue
+            kept_packs.append(pick)
+    return [*list(best.values()), *kept_packs], notes
 
 
 def score_torrent(
@@ -363,8 +382,8 @@ _SEASON_PACK_WORDS = (
 _NOT_EPISODE_PACK = re.compile(r"OVA|特典|剧场版|劇場版|电影版|電影版|\bSP\b|预告|預告|片頭|片尾|NCOP|NCED", re.IGNORECASE)
 
 
-# 标题第一段末尾粘着的集数，如「…于是10年后我成为了传说04」。
-_HEAD_EPISODE = re.compile(r"(?<!\d)(\d{1,2})\s*$")
+# 标题第一段末尾粘着的集数，如「…于是10年后我成为了传说04」；前面不能紧贴英文字母（避免把 MP4/x264/HEVC10 尾数当集数）。
+_HEAD_EPISODE = re.compile(r"(?<![0-9A-Za-z])(\d{1,2})\s*$")
 
 
 def _head_episode(title: str) -> int:

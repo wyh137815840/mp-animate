@@ -241,7 +241,7 @@ _DASHED_EPISODE = re.compile(
     rf"[-–]\s*(\d{{1,3}})(?:\s*v\d+)?(?=\s|\[|【|$|{_VIDEO_EXT})",
     re.IGNORECASE,
 )
-_BRACKET_EPISODE = re.compile(r"\[(\d{1,3})(?:\s*v\d+)?\]", re.IGNORECASE)
+_BRACKET_EPISODE = re.compile(r"[\[【](\d{1,3})(?:\s*v\d+)?[\]】]", re.IGNORECASE)
 _SPOKEN_EPISODE = re.compile(r"第\s*(\d{1,3})\s*[话話集]")
 
 

@@ -53,6 +53,8 @@ def classify_subscription(row: dict, genres_of=None) -> tuple[Show | None, str]:
         return None, "未在订阅"
     if _is_movie(row.get("type")):
         return None, "电影"
+    if _is_special_season(row.get("season")):
+        return None, "特典季"
     if _text_has_anime(row.get("type")):
         return _show_from(row), "类型是动漫"
     if _from_anime_source(row):
@@ -190,6 +192,15 @@ def _positive_int(value) -> int | None:
     except (TypeError, ValueError):
         return None
     return number if number > 0 else None
+
+
+def _is_special_season(value) -> bool:
+    if value is None or isinstance(value, bool) or str(value).strip() == "":
+        return False
+    try:
+        return int(value) == 0
+    except (TypeError, ValueError):
+        return False
 
 
 def _season(value) -> int | None:
