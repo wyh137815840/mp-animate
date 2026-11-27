@@ -1,3 +1,10 @@
 __pycache__/
 *.pyc
 .pytest_cache/
+config.json
+*.db
+*.db-wal
+*.db-shm
+last-run.json
+.env
+.git/APPROVED_SHA
