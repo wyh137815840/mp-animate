@@ -14,33 +14,47 @@ _APS_LIST = "https://aps.115.com/natsort/files.php"
 _PRO_LIST = "https://proapi.115.com/android/2.0/ufile/files"
 _WEB_LIST = "https://webapi.115.com/files"
 _FS_MKDIR = "https://webapi.115.com/files/add"
+_RB_DELETE = "https://webapi.115.com/rb/delete"
 _WEB_UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
 )
 _PAGE = 500
-_RETRY_WAITS = (5, 20, 40)
+_RETRY_WAITS = (3, 10, 20)
 _RETRY_STATUS = {405, 429, 500, 502, 503, 504}
 # 列目录时 405 不重试：aps 对这个账号回 405 时重试也没用，直接换接口。
 _LIST_RETRY_STATUS = {429, 500, 502, 503, 504}
 # 三个列目录接口都被挡时的冷却秒数：别再硬敲，把风控拖得更久
 _LIST_BLOCKED_COOLDOWN = 600
+# 线上真实会话跨轮共享冷却时间，避免下一轮重建会话又硬敲 115；单测注入 http 时不走全局状态。
+_LIVE_BLOCKED_UNTIL: dict[str, float] = {}
 
 
 class Pan115:
     """一条 Cookie 上的 115。不碰 MoviePilot 的开放平台存储。"""
 
-    def __init__(self, cookie: str, http=None, gap: float = 2.5, client_factory=None):
+    def __init__(self, cookie: str, http=None, gap: float = 2.5, client_factory=None, cancel=None):
         self.cookie = cookie
         self.user_id = _uid(cookie)
         self._dirs = {"/": "0"}
         self._list_url = _APS_LIST
-        self._blocked_until = 0.0
+        self._is_live = http is None
+        self._blocked_until = _LIVE_BLOCKED_UNTIL.get(self.user_id, 0.0) if self._is_live else 0.0
         self._gap = gap
         self._last_call = 0.0
         self._lock = threading.Lock()
+        self._cancel = cancel
+        self._owns_http = http is None
         self.http = http if http is not None else _live_http(cookie)
         self._client_factory = client_factory or _p115_client
+        self._p115 = None
+
+    def close(self) -> None:
+        if self._owns_http and hasattr(self.http, "close"):
+            try:
+                self.http.close()
+            except Exception:
+                pass
 
     def ensure_dir(self, path: str) -> str:
         """逐级保证目录存在。已有的目录直接返回 id，不再打 /folder/update。"""
@@ -93,7 +107,7 @@ class Pan115:
             _log(f"动漫 115 目录已存在，沿用 {built} {found}", level="info")
         return found
 
-    def dir_id(self, path: str) -> str:
+    def dir_id(self, path: str, strict: bool = True) -> str:
         folder = norm(path)
         if folder == "/":
             return "0"
@@ -101,7 +115,7 @@ class Pan115:
         built = ""
         for part in folder.strip("/").split("/"):
             built += "/" + part
-            parent = self._child_dir(built, parent, part)
+            parent = self._child_dir(built, parent, part, strict=strict)
             if not parent:
                 return ""
         return parent
@@ -109,13 +123,26 @@ class Pan115:
     def list_children(self, directory_id: str) -> list[dict]:
         items = []
         offset = 0
+        seen_ids: set[str] = set()
         while True:
             found = self._list_page(directory_id, offset)
             page = [_from_aps(row, directory_id) for row in _items(found)]
+            if not page:
+                return items
+            page_ids = {_file_id(row) or _name(row) for row in page}
+            if offset > 0 and page_ids and page_ids.issubset(seen_ids):
+                return items
+            seen_ids.update(page_ids)
             items.extend(page)
             if len(page) < _PAGE:
                 return items
             offset += _PAGE
+
+    def _blocked_now(self) -> float:
+        until = self._blocked_until
+        if self._is_live and self.user_id:
+            until = max(until, _LIVE_BLOCKED_UNTIL.get(self.user_id, 0.0))
+        return until
 
     def _list_page(self, directory_id: str, offset: int) -> dict:
         """列一页目录。
@@ -131,27 +158,37 @@ class Pan115:
             "show_dir": 1,
             "aid": 1,
         }
-        if self._blocked_until and time.monotonic() < self._blocked_until:
-            raise RuntimeError(f"115 列目录接口被挡，冷却中（{int(self._blocked_until - time.monotonic())} 秒）")
-        if self._list_url != _APS_LIST:
-            return self._call("GET", "", url=self._list_url, params=params)
-        try:
-            return self._call("GET", "", url=_APS_LIST, params=params, retry_statuses=_LIST_RETRY_STATUS)
-        except RuntimeError as exc:
-            last = str(exc)
-            _log(f"动漫 115 列目录失败（aps），换开放平台接口：{exc}", level="warning")
-        for url in (_PRO_LIST, _WEB_LIST):
+        blocked_until = self._blocked_now()
+        if blocked_until and time.monotonic() < blocked_until:
+            raise RuntimeError(f"115 列目录接口被挡，冷却中（{int(blocked_until - time.monotonic())} 秒）")
+        if self._list_url == _APS_LIST:
+            candidates = (_APS_LIST, _PRO_LIST, _WEB_LIST)
+        elif self._list_url == _PRO_LIST:
+            candidates = (_PRO_LIST, _WEB_LIST)
+        else:
+            candidates = (_WEB_LIST, _PRO_LIST)
+        last = ""
+        for idx, url in enumerate(candidates):
             try:
                 found = self._call("GET", "", url=url, params=params, retry_statuses=_LIST_RETRY_STATUS)
             except RuntimeError as exc:
                 last = str(exc)
-                _log(f"动漫 115 列目录失败（{url}）：{exc}", level="warning")
+                if url == _APS_LIST:
+                    _log(f"动漫 115 列目录失败（aps），换开放平台接口：{exc}", level="warning")
+                else:
+                    _log(f"动漫 115 列目录失败（{url}）：{exc}", level="warning")
                 continue
-            self._list_url = url
-            _log(f"动漫 115 改用 {url} 列目录", level="info")
+            if url != self._list_url:
+                self._list_url = url
+                _log(f"动漫 115 改用 {url} 列目录", level="info")
+            elif idx > 0:
+                _log(f"动漫 115 改用 {url} 列目录", level="info")
             return found
-        # 三个都被挡了：这一轮剩下的任务不再去敲 115，等冷却
-        self._blocked_until = time.monotonic() + _LIST_BLOCKED_COOLDOWN
+        # 备选接口全都被挡了：这一轮及冷却期内不再去敲 115
+        until = time.monotonic() + _LIST_BLOCKED_COOLDOWN
+        self._blocked_until = until
+        if self._is_live and self.user_id:
+            _LIVE_BLOCKED_UNTIL[self.user_id] = until
         _log(f"动漫 115 列目录接口都被挡了，冷却 {_LIST_BLOCKED_COOLDOWN} 秒再试", level="warning")
         raise RuntimeError(f"115 列目录失败：{directory_id}（{last}）")
 
@@ -162,21 +199,37 @@ class Pan115:
         self._post("/files/batch_rename", {f"files_new_name[{file_id}]": new_name, "user_id": self.user_id})
 
     def delete(self, file_id: str, parent_id: str) -> None:
-        self._post("/rb/delete", {"pid": parent_id, "fid": file_id, "user_id": self.user_id})
+        self._call(
+            "POST",
+            "/rb/delete",
+            url=_RB_DELETE,
+            data={"pid": parent_id, "fid[0]": file_id, "ignore_warn": 1},
+            headers={"User-Agent": _WEB_UA},
+        )
+
+    def _client(self):
+        if self._p115 is None:
+            self._p115 = self._client_factory(self.cookie)
+        return self._p115
 
     def add_magnet(self, magnet: str, directory_id: str) -> dict:
         """和 115 AV刮削一样，用 p115client 的云下载接口提交。"""
-        client = self._client_factory(self.cookie)
+        client = self._client()
         result = client.clouddownload_task_add_url({"url": magnet, "wp_path_id": str(directory_id)})
         return result if isinstance(result, dict) else {}
 
     def list_tasks(self, page: int = 1) -> dict:
         """云下载任务列表，收成和开放平台一样的 data.tasks。页码信息留下，整理才能翻完。"""
-        client = self._client_factory(self.cookie)
+        client = self._client()
         method = getattr(client, "clouddownload_task_list", None)
         if method is None:
             raise RuntimeError("p115client 没有 clouddownload_task_list")
-        payload = method({"page": page}) or {}
+        payload = method({"page": page})
+        if payload is None:
+            raise RuntimeError("115 离线列表返回空")
+        if isinstance(payload, dict) and _payload_failed(payload):
+            raise RuntimeError(f"115 离线列表失败：{_err_text(payload)}")
+        payload = payload or {}
         data = {"tasks": _task_rows(payload)}
         sources = []
         if isinstance(payload, dict):
@@ -204,7 +257,8 @@ class Pan115:
             self._dirs[path] = found
             return found
         search_error = None
-        if self._blocked_until and time.monotonic() < self._blocked_until:
+        blocked_until = self._blocked_now()
+        if blocked_until and time.monotonic() < blocked_until:
             # 115 正在挡我们，别再一个目录一个目录地去搜，等冷却过去再说。
             search_error = RuntimeError("115 列目录接口被挡，冷却中")
         else:
@@ -216,9 +270,8 @@ class Pan115:
         if found:
             self._dirs[path] = found
             return found
-        if strict and (list_error or search_error):
-            detail = list_error or search_error
-            raise RuntimeError(f"115 列目录失败 {path}：{detail}")
+        if strict and list_error is not None:
+            raise RuntimeError(f"115 列目录失败 {path}：{list_error}")
         return ""
 
     def search(self, keyword: str) -> list[dict]:
@@ -231,14 +284,26 @@ class Pan115:
     def _post(self, path: str, data: dict) -> dict:
         return self._call("POST", path, data=data)
 
+    def _sleep(self, seconds: float) -> None:
+        if seconds <= 0:
+            return
+        cancel = self._cancel
+        if cancel is not None and hasattr(cancel, "wait"):
+            if cancel.wait(seconds):
+                raise RuntimeError("已停止")
+            return
+        time.sleep(seconds)
+
     def _call(self, method: str, path: str, url: str = "", retry_statuses=None, **kwargs) -> dict:
         target = url or _APP + path
         label = path or target
         statuses = _RETRY_STATUS if retry_statuses is None else set(retry_statuses)
         last = ""
         for wait in (0, *_RETRY_WAITS):
+            if self._cancel is not None and getattr(self._cancel, "is_set", lambda: False)():
+                raise RuntimeError("已停止")
             if wait:
-                time.sleep(wait)
+                self._sleep(wait)
             self._pace()
             try:
                 response = self.http.request(method, target, **kwargs)
@@ -260,7 +325,7 @@ class Pan115:
         with self._lock:
             delay = self._last_call + self._gap - time.monotonic()
             if delay > 0:
-                time.sleep(delay)
+                self._sleep(delay)
             self._last_call = time.monotonic()
 
 
@@ -270,10 +335,15 @@ class CookieSession:
     def __init__(self, cookie: str, cancel, pan: Pan115 | None = None):
         self.cookie = cookie
         self.cancel = cancel
-        self.pan = pan or Pan115(cookie)
+        self.pan = pan or Pan115(cookie, cancel=cancel)
+
+    def close(self) -> None:
+        close_fn = getattr(self.pan, "close", None)
+        if callable(close_fn):
+            close_fn()
 
     def check_login(self) -> bool:
-        return "UID=" in (self.cookie or "")
+        return bool(_uid(self.cookie or ""))
 
     def sleep(self, seconds: int) -> None:
         if seconds > 0 and self.cancel is not None:
@@ -307,9 +377,10 @@ class CookieSession:
         file_id = _file_id(raw)
         if not file_id:
             return False
+        target_dir_id = self.pan.ensure_dir(dest_dir)
+        self.pan.move(file_id, target_dir_id)
         if new_name and new_name != node.name:
             self.pan.rename(file_id, new_name)
-        self.pan.move(file_id, self.pan.ensure_dir(dest_dir))
         return True
 
     def delete_dir(self, path: str) -> bool:
@@ -322,6 +393,11 @@ class CookieSession:
         parent = folder.rsplit("/", 1)[0] or "/"
         parent_id = "0" if parent == "/" else (self.pan.dir_id(parent) or "0")
         self.pan.delete(file_id, parent_id)
+        dirs = getattr(self.pan, "_dirs", None)
+        if isinstance(dirs, dict):
+            prefix = folder + "/"
+            for cached in [key for key in dirs if key == folder or key.startswith(prefix)]:
+                dirs.pop(cached, None)
         return True
 
     def add_offline(self, magnet: str, fileid: str):
@@ -357,14 +433,32 @@ def _p115_client(cookie: str):
 def _uid(cookie: str) -> str:
     for part in (cookie or "").split(";"):
         key, _, value = part.strip().partition("=")
-        if key == "UID":
-            return value.split("_", 1)[0]
+        if key.upper() == "UID":
+            return value.strip().split("_", 1)[0].strip()
     return ""
 
 
 def _is_transport(exc: Exception) -> bool:
     name = type(exc).__name__
     return "Transport" in name or "Timeout" in name or "Connection" in name
+
+
+def _payload_failed(payload: dict) -> bool:
+    state = payload.get("state")
+    if isinstance(state, str):
+        state_bad = state.strip().lower() in ("false", "0")
+    else:
+        state_bad = state in (False, 0)
+    if not state_bad:
+        return False
+    for key in ("errno", "errNo", "errcode", "code"):
+        val = payload.get(key)
+        if val not in (None, "", 0, "0"):
+            return True
+    for key in ("error", "error_msg", "message"):
+        if str(payload.get(key) or "").strip():
+            return True
+    return False
 
 
 def _checked(response, path: str) -> dict:
@@ -377,7 +471,7 @@ def _checked(response, path: str) -> dict:
         raise RuntimeError(f"115 {path} 返回的不是 JSON") from exc
     if not isinstance(payload, dict):
         return {}
-    if payload.get("state") in (False, 0) and payload.get("errno") not in (None, 0, "0"):
+    if _payload_failed(payload):
         raise RuntimeError(f"115 {path}：{_err_text(payload)}")
     return payload
 

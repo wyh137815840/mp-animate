@@ -153,21 +153,36 @@ def start_prewarm(library_name: str, paths: list[str], modules=None, cancel=None
     if not targets:
         return
 
+    def _stopped() -> bool:
+        return cancel is not None and getattr(cancel, "is_set", lambda: False)()
+
     def worker():
-        for _ in range(max(1, rounds)):
-            if cancel is not None and getattr(cancel, "is_set", lambda: False)():
+        total_rounds = max(1, rounds)
+        for attempt in range(total_rounds):
+            if _stopped():
                 return
             try:
+                all_done = True
+                matched_any = False
                 for _name, host, apikey, library_id, _lib in _match_emby(library_name, modules):
+                    matched_any = True
                     count = probe_once(host, apikey, library_id, targets)
+                    if count < len(set(targets)):
+                        all_done = False
                     if count:
                         _log(f"动漫 115 已给 Emby 预热 {count} 集的媒体信息")
-                        return
+                if matched_any and all_done:
+                    return
             except Exception as exc:
                 _log(f"动漫 115 预热 Emby 失败：{type(exc).__name__}", "warning")
-            if cancel is not None and getattr(cancel, "is_set", lambda: False)():
+            if _stopped() or attempt + 1 >= total_rounds:
                 return
-            time.sleep(max(5, wait))
+            delay = max(5, wait)
+            if cancel is not None and hasattr(cancel, "wait"):
+                if cancel.wait(delay):
+                    return
+            else:
+                time.sleep(delay)
 
     thread = threading.Thread(target=worker, name="anime115-prewarm", daemon=True)
     thread.start()

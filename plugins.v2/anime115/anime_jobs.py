@@ -23,7 +23,7 @@ from .anime_call import (
 )
 from .anime_dmhy import Pick, SearchOptions, select_shows
 from .anime_flatten import Node, apply_proposals, propose
-from .anime_names import Show, _fold_name, _has_episode_range, join_path, name_of, norm, parent_path, parse_episode, parse_episode_range, safe_dir_name, strip_mount_prefix, title_matches
+from .anime_names import Show, _continues_longer_name, _fold_keep, _fold_name, _has_episode_range, join_path, name_of, norm, parent_path, parse_episode, parse_episode_range, safe_dir_name, strip_mount_prefix, title_matches
 from .anime_playurl import PlayUrlError, play_url_for_strm
 from .anime_strm import commit_strm, pickcode_of, strm_relative
 from .anime_subs import (
@@ -187,7 +187,16 @@ def _organize_status(config: JobConfig, moves, *, error: str = "", stopped: bool
 
 
 def _strm_summary(moves) -> str:
-    errors = [item.get("strm_error") for item in moves if isinstance(item, dict) and item.get("strm_error")]
+    errors = []
+    for item in moves:
+        if not isinstance(item, dict):
+            continue
+        if item.get("strm_error"):
+            errors.append(item.get("strm_error"))
+            continue
+        for ep in item.get("episodes") or []:
+            if isinstance(ep, dict) and ep.get("strm_error"):
+                errors.append(ep.get("strm_error"))
     if not errors:
         return ""
     return f"strm 写入失败 {len(errors)} 个：{errors[0]}"
@@ -202,6 +211,48 @@ def _retry_pending_strm(tasks, session, config: JobConfig) -> tuple[list, bool]:
     cancel = getattr(session, "cancel", None)
     for task in tasks:
         if not isinstance(task, dict) or task.get("strm_status") != "failed":
+            continue
+        pending_list = task.get("strm_pending")
+        if isinstance(pending_list, list) and pending_list:
+            remaining = []
+            for entry in pending_list:
+                if not isinstance(entry, dict):
+                    continue
+                relative = str(entry.get("strm_relative") or "")
+                url = str(entry.get("strm_url") or "")
+                if not relative or not url:
+                    continue
+                if _event_set(cancel):
+                    remaining.append(entry)
+                    continue
+                try:
+                    path = commit_strm(config.strm_root, relative, url, cancel=cancel)
+                except OSError as exc:
+                    remaining.append(entry)
+                    notes.append({
+                        "action": "strm",
+                        "reason": "失败",
+                        "strm_error": str(exc),
+                        "show": task.get("show") or "",
+                        "name": entry.get("name") or task.get("title") or "",
+                    })
+                    continue
+                changed = True
+                notes.append({
+                    "action": "strm",
+                    "reason": "ok",
+                    "strm": path,
+                    "show": task.get("show") or "",
+                    "name": entry.get("name") or task.get("title") or "",
+                })
+            if remaining:
+                task["strm_pending"] = remaining
+            else:
+                task["strm_status"] = "written"
+                task.pop("strm_pending", None)
+                if task.get("status") == "submitted":
+                    task["status"] = "moved"
+                changed = True
             continue
         relative = str(task.get("strm_relative") or "")
         url = str(task.get("strm_url") or "")
@@ -221,6 +272,8 @@ def _retry_pending_strm(tasks, session, config: JobConfig) -> tuple[list, bool]:
             })
             continue
         task["strm_status"] = "written"
+        if task.get("status") == "submitted":
+            task["status"] = "moved"
         task.pop("strm_relative", None)
         task.pop("strm_url", None)
         changed = True
@@ -235,6 +288,24 @@ def _retry_pending_strm(tasks, session, config: JobConfig) -> tuple[list, bool]:
 
 
 def _remember_strm(task: dict, decision: dict) -> None:
+    if isinstance(decision.get("items"), list):
+        pending = []
+        any_written = False
+        for item in decision["items"]:
+            if not isinstance(item, dict):
+                continue
+            if item.get("strm") and not item.get("strm_error"):
+                any_written = True
+            for entry in item.get("strm_pending") or []:
+                if isinstance(entry, dict) and entry.get("strm_relative") and entry.get("strm_url"):
+                    pending.append(entry)
+        if pending:
+            task["strm_status"] = "failed"
+            task["strm_pending"] = pending
+        elif any_written:
+            task["strm_status"] = "written"
+            task.pop("strm_pending", None)
+        return
     if decision.get("strm") and not decision.get("strm_error"):
         task["strm_status"] = "written"
         task.pop("strm_relative", None)
@@ -284,6 +355,20 @@ class JobConfig:
     season_caps: dict = field(default_factory=dict)
 
 
+def _same_show_prefix(left: str, right: str) -> bool:
+    """判断两个剧名是否同剧的带后缀写法，挡住「死神 -> 死神少爷」前缀串剧。"""
+    lk = _fold_keep(left)
+    rk = _fold_keep(right)
+    if not lk or not rk:
+        return False
+    if lk == rk:
+        return True
+    short, long = (lk, rk) if len(lk) <= len(rk) else (rk, lk)
+    if not long.startswith(short):
+        return False
+    return not _continues_longer_name(long[len(short):])
+
+
 def _season_cap(caps: dict, show: str, season: int) -> int | None:
     """这一季最多多少集。认不出来就返回空，表示不做限制。"""
     if not caps or not show or season <= 0:
@@ -294,7 +379,7 @@ def _season_cap(caps: dict, show: str, season: int) -> int | None:
     for (name, number), total in caps.items():
         if int(number) != season:
             continue
-        if name.startswith(show) or show.startswith(name):
+        if _same_show_prefix(name, show):
             return int(total)
     return None
 
@@ -360,16 +445,15 @@ def run_daily(shows, session, entries_of, seen, now: datetime, config: JobConfig
         else None
     )
     chosen = []
-    checked = 0
+    unknown_checks = 0
     scan_limit = max(config.max_submit_per_run * 3, 5)
     for pick in _fair_order(picks):
-        if len(chosen) >= config.max_submit_per_run or checked >= scan_limit:
+        if len(chosen) >= config.max_submit_per_run or unknown_checks >= scan_limit:
             break
         if _episode_blocked(seen, pick, now):
             notes.append({"show": pick.show, "title": pick.torrent.title, "reason": "已经提交过"})
             continue
         if owned is not None:
-            checked += 1
             try:
                 in_library = owned.has(pick)
             except Exception as exc:
@@ -378,6 +462,8 @@ def run_daily(shows, session, entries_of, seen, now: datetime, config: JobConfig
             if in_library is True:
                 notes.append({"show": pick.show, "title": pick.torrent.title, "reason": "库里已有这一集"})
                 continue
+            if in_library is None:
+                unknown_checks += 1
         chosen.append(pick)
     if _cancelled(session):
         return _daily_stopped(config, inbox, chosen, notes, [])
@@ -478,6 +564,9 @@ def run_daily(shows, session, entries_of, seen, now: datetime, config: JobConfig
             session.sleep(config.offline_gap_seconds)
         if _cancelled(session):
             return _daily_stopped(config, inbox, chosen, notes, submitted)
+        if pick.torrent.infohash and pick.torrent.infohash in (seen.get("hashes") or {}):
+            notes.append({"show": pick.show, "title": pick.torrent.title, "reason": "已经提交过"})
+            continue
         magnet = pick.torrent.magnet
         try:
             result = _call(session, lambda magnet=magnet, folder=fileid: session.add_offline(magnet, folder))
@@ -634,17 +723,20 @@ def _organize_one(task, session, library, config, moves, offline=None, round_dea
         })
         return
     if why:
-        task["organize_reason"] = why
-        task["organize_checked_at"] = time.time()
-        if _pack_never_landed(task, offline, why):
-            task["status"] = "no_pack"
-            _job_log(
-                "动漫 115 这一包在 115 上已经没有了，不再整理："
-                f"{task.get('title') or task.get('show') or task.get('infohash') or ''}",
-                "warning",
-            )
+        if not config.dry_run:
+            task["organize_reason"] = why
+            task["organize_checked_at"] = time.time()
+            if _pack_never_landed(task, offline, why):
+                task["status"] = "no_pack"
+                _job_log(
+                    "动漫 115 这一包在 115 上已经没有了，不再整理："
+                    f"{task.get('title') or task.get('show') or task.get('infohash') or ''}",
+                    "warning",
+                )
         moves.append({"action": "leave", "reason": why, "task": task.get("infohash"), "nodes": [], "pack": pack})
         return
+    if not config.dry_run and task.get("pack_miss_count"):
+        task.pop("pack_miss_count", None)
     decision = _decide_move(task, files, library, pack, config.season_caps)
     decision["pack"] = pack
     if (decision.get("reason") == "没有视频" and confirmed and not files):
@@ -696,17 +788,30 @@ def _organize_one(task, session, library, config, moves, offline=None, round_dea
         decision["error"] = f"{dest_dir}：{failure}" if failure is not None else f"{dest_dir}：没有目录 id"
         return
     try:
-        existing = {item.name for item in _list_dir(session, dest_dir, deadline)}
+        dest_children = _list_dir(session, dest_dir, deadline)
+        existing = {item.name for item in dest_children}
+        existing_by_name = {item.name: item for item in dest_children if not getattr(item, "is_dir", False)}
     except JobStopped:
         raise
     except Exception:
         existing = set()
+        existing_by_name = {}
     if decision.get("items"):
         # 整包：一集一集搬，一集一个 strm
         moved_items = 0
         failed = 0
         for item in decision["items"]:
-            if any(video.name in existing for video in (item.get("videos") or [item["video"]])):
+            videos = item.get("videos") or [item["video"]]
+            if any(video.name in existing for video in videos):
+                in_place = [existing_by_name[video.name] for video in videos if video.name in existing_by_name]
+                if in_place:
+                    patched = dict(item)
+                    patched["videos"] = in_place
+                    patched["video"] = in_place[0]
+                    _apply_strm_item(decision, patched, config, write=True, cancel=getattr(session, "cancel", None))
+                    for key in ("strm", "strms", "strm_error", "strm_skipped", "strm_pending", "subs_written", "sub_error"):
+                        if key in patched:
+                            item[key] = patched[key]
                 item["skipped"] = "collision"
                 continue
             ok = True
@@ -735,6 +840,9 @@ def _organize_one(task, session, library, config, moves, offline=None, round_dea
             _apply_strm_item(decision, item, config, write=True, cancel=getattr(session, "cancel", None))
         decision["moved_episodes"] = moved_items
         decision["failed_episodes"] = failed
+        pack_strm_errors = [item.get("strm_error") for item in decision["items"] if item.get("strm_error")]
+        if pack_strm_errors:
+            decision["strm_error"] = pack_strm_errors[0]
         if moved_items:
             _remove_empty_dir(session, decision, pack)
         if failed:
@@ -743,6 +851,7 @@ def _organize_one(task, session, library, config, moves, offline=None, round_dea
             decision["reason"] = "整包有集没搬成"
             return
         task["status"] = "moved"
+        _remember_strm(task, decision)
         return
     if decision["name"] in existing:
         # 文件已经在 115 的目标目录里了，但 strm 还没写出来（上一轮搬完没写成，
@@ -871,15 +980,19 @@ def run_flatten(session, config: JobConfig, report=None) -> dict:
             if budget_exceeded(started, ROUND_BUDGET):
                 _job_log("动漫 115 摊平超过时间预算，先收尾", "warning")
                 break
-            nodes.extend(_flatten_list(session, root, depth=6))
+            nodes.extend(_flatten_list(session, root, depth=6, deadline=started + ROUND_BUDGET))
     except JobStopped:
         return {"ok": False, "error": "已停止", "counts": {}, "dry_run": config.dry_run, "moved": 0}
+    except TimeoutError as exc:
+        _job_log(f"动漫 115 摊平列目录超时：{exc}", "warning")
+        if not nodes:
+            return {"ok": False, "error": f"摊平列目录超时：{exc}", "counts": {}, "dry_run": config.dry_run, "moved": 0}
     if _cancelled(session):
         return {"ok": False, "error": "已停止", "counts": {}, "dry_run": config.dry_run, "moved": 0}
     proposals = propose(nodes, roots, config.min_episode_mb * 1024 * 1024)
     apply = (not config.dry_run) and config.flatten_apply
     try:
-        moved = apply_proposals(proposals, session, apply, config.flatten_max_moves)
+        moved = apply_proposals(proposals, session, apply, config.flatten_max_moves, config.move_gap_seconds)
     except Stopped as exc:
         raise JobStopped(str(exc)) from exc
     if moved:
@@ -1245,7 +1358,7 @@ def _include_seen(tasks, seen) -> None:
         key = str(infohash or "").lower()
         if not key or key in known or not isinstance(row, dict):
             continue
-        if row.get("status") in _ORGANIZE_DONE:
+        if row.get("status") in _ORGANIZE_DONE or row.get("status") in _ORGANIZE_DEAD:
             continue
         if row.get("status") in _ORGANIZE_EMPTY:
             # 空壳包不再拉回整理队列（扫了也是空），
@@ -1393,18 +1506,26 @@ class _OwnedIndex:
         folders = self._candidate_folders(getattr(pick, "show", "") or "")
         if not folders:
             return False
-        season = int(getattr(pick, "season", 0) or 0)
+        show_name = getattr(pick, "show", "") or ""
+        raw_season = int(getattr(pick, "season", 0) or 0)
+        season = raw_season
         episode = int(getattr(pick, "episode", 0) or 0)
         # 查库里已有之前先按订阅上限换算成真正的季集号：发布用绝对编号时
         # （第二季接着第一季往下写），不换算会重复提交库里已有的集。
         caps = getattr(self.config, "season_caps", None) or {}
-        if season > 0 and episode > 0 and caps:
-            season, episode = _resolve_episode(
-                getattr(pick, "show", "") or "", season, season, episode, caps)
         span = getattr(pick, "pack", None) or None
         if span and int(span[1]) > int(span[0]):
             # 整包：包里还缺集就还值得下，只看第一集会把整包误判成已有
-            return self._pack_missing(pick, folders, season, int(span[0]), int(span[1]))
+            first_ep, last_ep = int(span[0]), int(span[1])
+            if raw_season > 0 and caps:
+                s1, ep1 = _resolve_episode(show_name, raw_season, raw_season, first_ep, caps)
+                s2, ep2 = _resolve_episode(show_name, raw_season, raw_season, last_ep, caps)
+                if s1 == s2 and ep2 >= ep1:
+                    return self._pack_missing(pick, folders, s1, ep1, ep2)
+            return self._pack_missing(pick, folders, season, first_ep, last_ep)
+        if season > 0 and episode > 0 and caps:
+            season, episode = _resolve_episode(
+                show_name, season, season, episode, caps)
         if season <= 0 or episode <= 0:
             return None
         unknown = False
@@ -1463,10 +1584,9 @@ class _OwnedIndex:
             if safe_dir_name(stem) == wanted or stem == raw:
                 found.append(name)
                 continue
-            # 「神之塔 -Tower of God (2020)」这种「剧名 + 副标题 (年份)」也算同一部。
-            folded_stem = _fold_name(stem)
-            folded_wanted = _fold_name(wanted or raw)
-            if folded_wanted and folded_stem.startswith(folded_wanted):
+            # 「神之塔 -Tower of God (2020)」这种「剧名 + 副标题 (年份)」也算同一部，
+            # 但要挡住「死神 -> 死神少爷与黑女仆 (2021)」这种前缀串剧。
+            if _same_show_prefix(stem, wanted or raw):
                 found.append(name)
         return found
 
@@ -1485,20 +1605,23 @@ class _OwnedIndex:
         ]
         if not season_dirs:
             return set()
+        caps = getattr(self.config, "season_caps", None) or {}
+        matched_year = _SHOW_YEAR.match(folder.strip())
+        show_stem = matched_year.group(1).strip() if matched_year else folder.strip()
         episodes: set[int] = set()
         for season_dir in season_dirs:
             if self._expired():
                 return None
             try:
-                files = _list_dir(self.session, season_dir.path)
+                top_files = _list_dir(self.session, season_dir.path)
             except JobStopped:
                 raise
             except Exception:
                 continue
-            # 季目录里常留着发布包的子目录，集数文件还在里面，要一并算进来，
-            # 否则「库里已有这一集」会误判成没有，把已有的集再下一遍。
-            for item in files:
-                if not getattr(item, "is_dir", False):
+            files = list(top_files)
+            # 季目录里常留着发布包的子目录，只展开一层包目录，不在遍历时原地追加导致无限递归。
+            for item in top_files:
+                if not getattr(item, "is_dir", False) or is_subtitle_dir(item.name):
                     continue
                 if self._expired():
                     return None
@@ -1509,9 +1632,24 @@ class _OwnedIndex:
                 except Exception:
                     continue
             for item in files:
-                parsed = parse_episode(item.name)
-                if parsed is not None and parsed[0] == season:
-                    episodes.add(parsed[1])
+                if getattr(item, "is_dir", False):
+                    continue
+                suffix = _suffix(item.name)
+                if suffix not in VIDEO_EXTS and suffix != ".strm":
+                    continue
+                if "sample" in item.name.lower():
+                    continue
+                check_name = item.name[:-5] if suffix == ".strm" else item.name
+                parsed = _episode_of_name(check_name, season)
+                if parsed is None:
+                    continue
+                resolved_season, resolved_ep = parsed
+                if caps:
+                    resolved_season, resolved_ep = _resolve_episode(
+                        show_stem, _content_season(check_name) or 0, season, parsed[1], caps
+                    )
+                if resolved_season == season and resolved_ep > 0:
+                    episodes.add(resolved_ep)
         return episodes
 
 
@@ -1580,15 +1718,26 @@ def _scope_to_pack(session, task: dict, offline: dict, deadline: float = None) -
                 known.add(node.path)
         return files, chosen.path, "", True
     dirs = [item for item in children if item.is_dir]
-    if not dirs:
-        videos = _real_videos(children)
-        if len(videos) > 1 and wanted:
-            matched = _match_one(videos, wanted, episode)
-            if len(matched) == 1:
-                return _file_and_sidecars(children, matched[0]), matched[0].path, "", True
-        files = _flatten_list(session, inbox, depth=3, deadline=deadline)
-        return files, inbox, "", _pack_seen(session, inbox, children, files, deadline)
     label = wanted[0] if wanted else (task.get("show") or task.get("infohash") or "")
+    if not dirs:
+        if not children:
+            # 日期收件箱本身为空并不代表当前任务的包是空壳包（包压根没落地）。
+            return [], "", f"找不到这一包：{label}；收件箱为空", False
+        videos = _real_videos(children)
+        if videos:
+            if len(videos) > 1 and wanted:
+                matched = _match_one(videos, wanted, episode)
+                if len(matched) == 1:
+                    return _file_and_sidecars(children, matched[0]), matched[0].path, "", True
+            compatible = [
+                v for v in videos
+                if _title_hits(v, task) or not _pack_series_labels(v.name)
+            ]
+            if not compatible:
+                listed_files = "、".join(item.name for item in videos[:8])
+                return [], "", f"找不到这一包：{label}；现有 {listed_files}", False
+        files = _flatten_list(session, inbox, depth=3, deadline=deadline)
+        return files, inbox, "", False
     listed = "、".join(item.name for item in dirs[:8])
     return [], "", f"找不到这一包：{label}；现有 {listed}", False
 
@@ -2440,7 +2589,7 @@ def _pack_series_labels(name: str) -> list[str]:
             continue
         labels.append(segment)
     cleaned = _PACK_TAGS.sub(" ", body)
-    cleaned = re.sub(r"(?i)\b(?:s\d{1,2}e\d{1,3}|ova\d*|oad|sp\d*|mini)\b", " ", cleaned)
+    cleaned = re.sub(r"(?i)\b(?:s\d{1,2}e\d{1,3}|ep?(?:isode)?\s*\d{1,3}|ova\d*|oad|sp\d*|mini)\b", " ", cleaned)
     cleaned = re.sub(r"(?i)\s+end\b", " ", cleaned)
     cleaned = re.sub(r"(?i)\s+s\d{1,2}\b", " ", cleaned)
     cleaned = re.sub(r"(?:\s*[-–]\s*|\s+)\d{1,3}(?:\.\d+)?\s*$", " ", cleaned)
@@ -2645,7 +2794,7 @@ def _show_caps(caps: dict, show: str) -> dict[int, int]:
             continue
         if season <= 0 or size <= 0:
             continue
-        if name.startswith(show) or show.startswith(name):
+        if _same_show_prefix(name, show):
             merged[season] = size
     return merged
 
@@ -2655,17 +2804,22 @@ def _absolute_season(show: str, episode: int, caps: dict) -> tuple[int, int] | N
 
     有些大包接着上一季的集数往下写：两季的剧，第二季按规矩该写 S02E01，
     他们写成 S01E13。这里按每季的集数累加，找出这个集号真正属于哪一季。
-    换算不出来返回空，不猜。
+    必须从第 1 季起连续有各季集数才能累加；若缺少前置季（例如只订阅了第 2 季），
+    绝不能把 S01 的集号当成第 2 季的前几集。
     """
     mapping = _show_caps(caps, show)
     if not mapping or episode <= 0:
         return None
     total = 0
+    expected = 1
     for season in sorted(mapping):
+        if season != expected:
+            return None
         size = mapping[season]
         if total < episode <= total + size:
             return (season, episode - total)
         total += size
+        expected += 1
     return None
 
 
@@ -2840,6 +2994,10 @@ def _finish_existing(session, task: dict, decision: dict, config: JobConfig, mov
         decision["action"] = "leave"
         decision["reason"] = "collision"
         return
+    def _record_once() -> None:
+        if not any(entry is decision for entry in moves):
+            moves.append(decision)
+
     # 用库里的那个文件来写 strm：pickcode 要指向真正在库里的那个。
     decision["nodes"] = nodes
     _apply_strm(decision, config, write=write_strm,
@@ -2849,20 +3007,21 @@ def _finish_existing(session, task: dict, decision: dict, config: JobConfig, mov
         decision["reason"] = "补写 strm"
         task["status"] = "moved"
         _remember_strm(task, decision)
-        moves.append(decision)
+        _record_once()
         return
     if decision.get("strm_error"):
-        # strm 没写成：记下来，下一轮接着补。
+        # 文件已在 115 目标目录中，strm 暂未写成：标 moved + strm_status=failed，由下一轮 _retry_pending_strm 补写。
         decision["action"] = "leave"
         decision["reason"] = "补写 strm 失败"
+        task["status"] = "moved"
         task["strm_status"] = "failed"
         task["strm_relative"] = decision.get("strm_relative") or ""
         task["strm_url"] = decision.get("strm_url") or ""
-        moves.append(decision)
+        _record_once()
         return
     decision["action"] = "leave"
     decision["reason"] = "collision"
-    moves.append(decision)
+    _record_once()
 
 
 def _apply_strm(decision: dict, config: JobConfig, write: bool, cancel=None) -> None:
@@ -2896,6 +3055,7 @@ def _apply_strm_item(decision: dict, item: dict, config: JobConfig, write: bool,
         return
     written = []
     errors = []
+    pending = []
     for video in videos:
         result = _write_strm_for(
             decision,
@@ -2910,6 +3070,12 @@ def _apply_strm_item(decision: dict, item: dict, config: JobConfig, write: bool,
             written.append(result["strm"])
         if result.get("strm_error"):
             errors.append(result["strm_error"])
+            if result.get("strm_relative") and result.get("strm_url"):
+                pending.append({
+                    "strm_relative": result["strm_relative"],
+                    "strm_url": result["strm_url"],
+                    "name": video.name,
+                })
         if result.get("strm_skipped"):
             item["strm_skipped"] = result["strm_skipped"]
         if result.get("strm_relative") and not result.get("strm_skipped"):
@@ -2920,6 +3086,8 @@ def _apply_strm_item(decision: dict, item: dict, config: JobConfig, write: bool,
         item["strms"] = written
     if errors:
         item["strm_error"] = errors[0]
+    if pending:
+        item["strm_pending"] = pending
 
 
 def _apply_subtitles(decision: dict, subs: list, config: JobConfig, relative: str,
@@ -3018,9 +3186,11 @@ def _remove_empty_dir(session, decision: dict, pack: str) -> None:
     if not folder or folder == "/" or not folder.startswith("/离线下载"):
         return
     try:
-        if session.list_dir(folder):
+        if _list_dir(session, folder):
             return
-        session.delete_dir(folder)
+        _call(session, lambda: session.delete_dir(folder), _STORAGE_CALL_TIMEOUT)
+    except JobStopped:
+        raise
     except Exception as exc:
         _job_log(f"动漫 115 清理空包目录失败 {folder}：{exc}", "warning")
 
@@ -3087,10 +3257,13 @@ def run_split(session, config: JobConfig, limit: str = "", report=None) -> dict:
         return {"ok": False, "error": "115 未登录", "items": [], "dry_run": config.dry_run}
     started = time.monotonic()
     deadline = started + _TASK_BUDGET * 3
-    shows = _list_dir(session, chosen or library)
+    if chosen and norm(chosen) != norm(library):
+        show_nodes = [Node(norm(chosen), name_of(chosen), True)]
+    else:
+        show_nodes = [node for node in _list_dir(session, library) if node.is_dir]
     items = []
     moved = failed = 0
-    for show in [node for node in shows if node.is_dir]:
+    for show in show_nodes:
         if _cancelled(session):
             return {"ok": False, "error": "已停止", "items": items, "dry_run": config.dry_run}
         for season_dir in [node for node in _list_dir(session, show.path) if node.is_dir]:
@@ -3121,7 +3294,9 @@ def _split_nested_pack(session, show: Node, season_dir: Node, nested: Node, vide
                        files: list[Node], config: JobConfig, deadline: float):
     """把季目录里多出来的那层包拆开。返回 (记录, 搬成几集, 失败几集)。"""
     season = _season_dir_number(season_dir.name)
-    items = _pack_items(videos, {"season": season}, nested.name, files)
+    matched_year = _SHOW_YEAR.match((show.name or "").strip())
+    show_stem = matched_year.group(1).strip() if matched_year else (show.name or "").strip()
+    items = _pack_items(videos, {"show": show_stem, "season": season, "title": nested.name}, nested.name, files, config.season_caps)
     if not items:
         return None
     decision = {
@@ -3136,7 +3311,23 @@ def _split_nested_pack(session, show: Node, season_dir: Node, nested: Node, vide
         "pack": nested.path,
     }
     for item in items:
-        item["nodes"] = [item["video"], *_pack_sidecars(files, item["video"])]
+        nodes = []
+        subs = []
+        for video in item.get("videos") or [item["video"]]:
+            sidecars = _pack_sidecars(files, video)
+            found = match_subtitles(files, video, int(item.get("episode") or 0), int(item.get("season") or 0))
+            known = {node.path for node in sidecars}
+            for node in found:
+                if node.path not in known:
+                    sidecars.append(node)
+                    known.add(node.path)
+            nodes.append(video)
+            nodes.extend(sidecars)
+            for node in found:
+                if node not in subs:
+                    subs.append(node)
+        item["nodes"] = nodes
+        item["subs"] = subs
     decision["items"] = items
     decision["nodes"] = [node for item in items for node in item["nodes"]]
     if config.dry_run:
@@ -3152,14 +3343,15 @@ def _split_nested_pack(session, show: Node, season_dir: Node, nested: Node, vide
     except Exception:
         existing = set()
     for item in items:
-        if item["video"].name in existing:
+        if any(video.name in existing for video in (item.get("videos") or [item["video"]])):
             # 季目录里已经有同名文件，这一集跳过，不覆盖
             item["skipped"] = "collision"
             continue
         ok = True
         for node in item["nodes"]:
+            new_name = _move_name(item, node)
             try:
-                ok = _call(session, lambda node=node: session.move(node, season_dir.path, node.name),
+                ok = _call(session, lambda node=node, new_name=new_name: session.move(node, season_dir.path, new_name),
                            _task_limit(deadline))
             except JobStopped:
                 raise
@@ -3178,8 +3370,10 @@ def _split_nested_pack(session, show: Node, season_dir: Node, nested: Node, vide
     decision["moved_episodes"] = moved
     decision["failed_episodes"] = failed
     try:
-        if not session.list_dir(nested.path):
-            session.delete_dir(nested.path)
+        if not _list_dir(session, nested.path, deadline):
+            _call(session, lambda: session.delete_dir(nested.path), _STORAGE_CALL_TIMEOUT)
+    except JobStopped:
+        raise
     except Exception:
         pass
     return decision, moved, failed

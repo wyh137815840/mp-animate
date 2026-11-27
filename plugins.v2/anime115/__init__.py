@@ -46,7 +46,7 @@ from .anime_jobs import (
     run_split,
     run_strm as write_library_strm,
 )
-from .anime_names import Show, _fold_name, norm, parse_watchlist
+from .anime_names import Show, _fold_name, norm, parse_watchlist, title_matches
 from .anime_subscribe import parse_cap_overrides, load_mp_subscriptions, shows_from_subscriptions
 from .anime_tmdb import live_bounds, shanghai_today
 
@@ -54,7 +54,7 @@ from .anime_tmdb import live_bounds, shanghai_today
 _ALIAS_SEARCH_THRESHOLD = 3
 
 _FORM_NOTE = (
-    "先保持「只预览」。115 Cookie 含 UID= 时，本轮离线、整理和摊平都走这条 Cookie。"
+    "先保持「只预览」。115 Cookie 含 UID= 时，整理、摊平、strm 以及查库已有/开放平台兜底走这条 Cookie。"
     "留空或没有 UID= 时使用存储 ID 对应的已登录 115，默认 u115。"
     "strm 目录填这台 Emby 媒体库正在扫描的路径。整理成功后按季目录写 strm，不写 nfo。"
     "已经在库里的文件用 job=strm 重新生成 strm，不移动。strm 默认写内网播放地址，局域网不再走外网域名。"
@@ -73,7 +73,7 @@ class Anime115(_PluginBase):
     plugin_name = "动漫 115"
     plugin_desc = "从动漫花园补连载磁力，用已登录的 115 离线，并在安全时摊平整包。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "1.0.86"
+    plugin_version = "1.0.87"
     plugin_author = "local"
     author_url = "https://github.com/wyh137815840/mp-animate"
     plugin_config_prefix = "anime115_"
@@ -351,6 +351,7 @@ class Anime115(_PluginBase):
             "fansub_prefer": "",
             "subscribe_source": "mp",
             "watchlist": "",
+            "season_cap_overrides": "",
             "tmdb_api_key": "",
             "flatten_roots": "",
             "min_episode_mb": 80,
@@ -497,13 +498,11 @@ class Anime115(_PluginBase):
 
     def run_strm(self, root: str = "") -> dict:
         """给库里已有的视频补 strm，不移动。"""
-        self._strm_limit = root
-        return self._guard("strm", self._strm)
+        return self._guard("strm", lambda: self._strm(root))
 
     def run_split(self, root: str = "") -> dict:
         """把库里放错位置的整包拆成一集一集。"""
-        self._split_limit = root
-        return self._guard("split", self._split)
+        return self._guard("split", lambda: self._split(root))
 
     def _guard(self, kind: str, func) -> dict:
         if not hasattr(self, "_lock"):
@@ -547,7 +546,11 @@ class Anime115(_PluginBase):
                 "progress": self._progress.get("progress"),
                 "state": self._progress.get("state"),
             }
-            self.save_data("last_run", payload)
+            try:
+                self.save_data("last_run", payload)
+                self._push_history(payload)
+            except Exception as save_exc:
+                logger.warning(f"动漫 115 {kind} 停止状态落库失败：{save_exc}")
             return payload
         except Exception as exc:
             logger.error(f"动漫 115 {kind} 失败：{exc}", exc_info=True)
@@ -560,7 +563,12 @@ class Anime115(_PluginBase):
                 "progress": self._progress.get("progress"),
                 "state": self._progress.get("state"),
             }
-            self.save_data("last_run", payload)
+            try:
+                self.save_data("last_run", payload)
+                self._push_history(payload)
+            except Exception as save_exc:
+                logger.warning(f"动漫 115 {kind} 失败状态落库失败：{save_exc}")
+            self._announce(payload)
             return payload
         finally:
             self._lock.release()
@@ -602,17 +610,20 @@ class Anime115(_PluginBase):
         session = self._mp_session()
         cancel = getattr(session, "cancel", None)
         cookie_session = self._owned_session()
-        result = run_daily(
-            shows,
-            session,
-            lambda show: _entries_for(show, cancel, gap),
-            seen,
-            moment,
-            config,
-            report=self._report,
-            owned_session=cookie_session,
-            fallback_session=cookie_session,
-        )
+        try:
+            result = run_daily(
+                shows,
+                session,
+                lambda show: _entries_for(show, cancel, gap),
+                seen,
+                moment,
+                config,
+                report=self._report,
+                owned_session=cookie_session,
+                fallback_session=cookie_session,
+            )
+        finally:
+            _close_session(cookie_session)
         self._save_alias_cache()
         result["notes"] = skipped + (result.get("notes") or [])
         result["subscribes"] = [
@@ -728,7 +739,11 @@ class Anime115(_PluginBase):
         seen = self.get_data("seen") or {}
         if not isinstance(seen, dict):
             seen = {}
-        result = run_organize(tasks, self._session(), self._config(), report=self._report, seen=seen)
+        session = self._session()
+        try:
+            result = run_organize(tasks, session, self._config(), report=self._report, seen=seen)
+        finally:
+            _close_session(session)
         changed = result.pop("seen_changed", False)
         persist = result.pop("persist", False)
         if not result.get("dry_run") and (result.get("ok") or persist):
@@ -745,18 +760,30 @@ class Anime115(_PluginBase):
         return result
 
     def _flatten(self) -> dict:
-        return run_flatten(self._session(), self._config(), report=self._report)
+        session = self._session()
+        try:
+            return run_flatten(session, self._config(), report=self._report)
+        finally:
+            _close_session(session)
 
-    def _strm(self) -> dict:
-        limit = getattr(self, "_strm_limit", "") or ""
-        result = write_library_strm(self._session(), self._config(), limit, report=self._report)
+    def _strm(self, root: str = "") -> dict:
+        limit = root or getattr(self, "_strm_limit", "") or ""
+        session = self._session()
+        try:
+            result = write_library_strm(session, self._config(), limit, report=self._report)
+        finally:
+            _close_session(session)
         wrote = not result.get("dry_run") and int(result.get("written") or 0) > 0
         self._refresh_emby_result(result, wrote, int(result.get("written") or 0) > 0)
         return result
 
-    def _split(self) -> dict:
-        limit = getattr(self, "_split_limit", "") or ""
-        result = run_split(self._session(), self._config(), limit, report=self._report)
+    def _split(self, root: str = "") -> dict:
+        limit = root or getattr(self, "_split_limit", "") or ""
+        session = self._session()
+        try:
+            result = run_split(session, self._config(), limit, report=self._report)
+        finally:
+            _close_session(session)
         moved = int(result.get("moved") or 0)
         if moved and not result.get("dry_run"):
             self._refresh_emby_result(result, wrote=True, planning=False)
@@ -821,10 +848,14 @@ class Anime115(_PluginBase):
         caps = {}
         for row in rows or []:
             name = str(row.get("name") or "").strip()
+            keyword = str(row.get("keyword") or "").strip()
             season = _as_int(row.get("season"), 0)
             total = _as_int(row.get("total_episode"), 0)
-            if name and season > 0 and total > 0:
-                caps[(name, season)] = total
+            if season > 0 and total > 0:
+                if name:
+                    caps[(name, season)] = total
+                if keyword and keyword != name:
+                    caps[(keyword, season)] = total
         caps.update(self._cap_overrides())
         return caps
 
@@ -990,13 +1021,18 @@ class Anime115(_PluginBase):
         counts = data.get("counts") or {}
         if counts:
             lines.append(
-                "摊平 安全 {ok_eligible_non_collision}，碰撞 {collision}，不确定 {uncertain}，跳过 {skip}，已移动 {moved}".format(
+                "摊平 安全 {ok}，碰撞 {col}，不确定 {unc}，跳过 {sk}，已移动 {moved}".format(
                     moved=data.get("moved", 0),
-                    **counts,
+                    ok=counts.get("ok_eligible_non_collision", 0),
+                    col=counts.get("collision", 0),
+                    unc=counts.get("uncertain", 0),
+                    sk=counts.get("skip", 0),
                 )
             )
         for item in (data.get("picks") or [])[:20]:
-            lines.append(f"选中  {item.get('show')}  S{item.get('season'):02d}E{item.get('episode'):02d}  {item.get('title')}")
+            lines.append(
+                f"选中  {item.get('show')}  S{int(item.get('season') or 0):02d}E{int(item.get('episode') or 0):02d}  {item.get('title')}"
+            )
         for item in (data.get("notes") or [])[:20]:
             lines.append(f"跳过  {item.get('show')}  {item.get('reason')}  {item.get('title')}")
         for item in (data.get("moves") or [])[:20]:
@@ -1023,8 +1059,10 @@ class _Mp115:
         return bool(U115Pan().check())
 
     def sleep(self, seconds: int) -> None:
-        if seconds > 0 and not self.cancel.wait(seconds):
+        if seconds > 0 and self.cancel is not None and not self.cancel.wait(seconds):
             return
+        if seconds > 0 and self.cancel is None:
+            time.sleep(seconds)
 
     def ensure_dir(self, path: str):
         return StorageChain().get_folder(self.storage, Path(norm(path)))
@@ -1183,7 +1221,9 @@ def _entries_for(show: Show, cancel, gap: dict) -> list:
                 torrents.extend(fresh)
                 known.update(item.title for item in fresh)
                 logger.info(f"动漫 115 {show.keyword} 用别名 {alias} 补到 {len(fresh)} 条")
-    if _event_set(cancel) or all(item.size for item in torrents):
+    # 仅在确实有匹配本剧标题、且缺体积的候选时才补拉列表页，避免不相关结果频繁触发 dmhy 429。
+    need_sizes = any(not item.size and title_matches(item.title, show) for item in torrents)
+    if _event_set(cancel) or not need_sizes:
         return torrents
     _pause(cancel, 2)
     if _event_set(cancel):
@@ -1275,6 +1315,15 @@ def _as_int(value, default: int) -> int:
         return int(value)
     except (TypeError, ValueError):
         return default
+
+
+def _close_session(session) -> None:
+    close_fn = getattr(session, "close", None)
+    if callable(close_fn):
+        try:
+            close_fn()
+        except Exception:
+            pass
 
 
 def _now() -> str:

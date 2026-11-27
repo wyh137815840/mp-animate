@@ -683,12 +683,17 @@ class RecoveryTest(unittest.TestCase):
             episode = 1
             pack = None
 
+        tz = datetime.timezone(datetime.timedelta(hours=8))
+        now = datetime.datetime.now(tz)
+        recent = (now - datetime.timedelta(days=1)).isoformat()
+        expired = (now - datetime.timedelta(days=4)).isoformat()
         seen = {"hashes": {"oldhash": {"status": "no_video",
-                                       "at": "2026-11-15T00:00:00+08:00",
+                                       "at": recent,
                                        "show": "测试剧", "season": 1, "episode": 1}},
                 "episodes": {"测试剧|1|1": "oldhash"}}
-        now = datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=8)))
         self.assertTrue(_episode_blocked(seen, Pick(), now))
+        seen["hashes"]["oldhash"]["at"] = expired
+        self.assertFalse(_episode_blocked(seen, Pick(), now))
 
     def test_the_same_failed_magnet_is_not_submitted_twice(self):
         """换源可以重试，但同一个死 magnet 不能再提交一次。"""

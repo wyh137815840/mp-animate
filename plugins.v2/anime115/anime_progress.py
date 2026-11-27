@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-_VERBS = {"daily": "每日", "organize": "整理", "flatten": "摊平", "strm": "strm"}
+_VERBS = {"daily": "每日", "organize": "整理", "flatten": "摊平", "strm": "strm", "split": "拆包"}
 
 
 def format_state(snap: dict | None) -> str:
@@ -39,9 +39,16 @@ def format_progress(snap: dict | None) -> str:
 
 
 def advance(state: dict | None, patch: dict) -> dict:
-    """把一次上报并进当前进度，并写好两行展示文案。"""
-    merged = dict(state or {})
-    merged.update(patch or {})
+    """把一次上报并进当前进度，并写好两行展示文案。切换作业类型或新轮起点时清掉旧计数。"""
+    previous = dict(state or {})
+    incoming = dict(patch or {})
+    if incoming.get("job") and incoming.get("job") != previous.get("job"):
+        merged = incoming
+    elif incoming.get("phase") == "running" and incoming.get("index") == 0:
+        merged = incoming
+    else:
+        merged = previous
+        merged.update(incoming)
     merged["progress"] = format_progress(merged)
     merged["state"] = format_state(merged)
     return merged

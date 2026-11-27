@@ -140,12 +140,17 @@ def title_matches(title: str, show: Show) -> bool:
         if folded_name and folded_name in folded_title:
             return True
     # 别名命中就认。TMDB 别名够特别（BLEACH、千年血战篇、ブリーチ），
-    # 能把本剧的续作名和同名别的剧分开。
+    # 能把本剧的续作名和同名别的剧分开。短拉丁缩写必须按整词匹配，避免 K/Re/Air 误中。
     for alias in show.extra_aliases:
         folded_alias = _fold_name(alias)
         if not folded_alias or folded_alias in _fold_name(show.keyword):
             continue
         if len(folded_alias) < 3 and not folded_alias.isascii():
+            continue
+        if folded_alias.isascii() and len(folded_alias) < 4:
+            alias_kept = _fold_keep(alias).strip()
+            if len(alias_kept) >= 2 and re.search(rf"(?<![a-z0-9]){re.escape(alias_kept)}(?![a-z0-9])", kept):
+                return True
             continue
         if folded_alias in folded_title:
             return True
@@ -217,8 +222,8 @@ def _kept(ch: str) -> bool:
 
 # 季标记只从明确写法里取，避免把分辨率、版本号、码率当成季。
 _SEASON_EPISODE = re.compile(r"S(\d{1,2})\s*E(\d{1,3})", re.IGNORECASE)
-_SEASON_CN = re.compile(r"第\s*(\d{1,2}|[一二三四五六七八九十])\s*[季期]")
-_SEASON_CN_PERIOD = re.compile(r"(\d{1,2}|[一二三四五六七八九十])\s*期")
+_SEASON_CN = re.compile(r"第\s*(\d{1,2}|十[一二三四五六七八九]?|[一二三四五六七八九])\s*[季期]")
+_SEASON_CN_PERIOD = re.compile(r"(?<![一二三四五六七八九十\d])(\d{1,2}|十[一二三四五六七八九]?|[一二三四五六七八九])\s*期")
 _SEASON_EN = re.compile(r"season\s*(\d{1,2})|(\d{1,2})\s*(?:st|nd|rd|th)\s*season", re.IGNORECASE)
 _S_SEASON_EPISODE = re.compile(r"(?<![0-9A-Za-z])S(\d{1,2})\s*[-–~]\s*(\d{1,3})(?![0-9A-Za-z])", re.IGNORECASE)
 # 整包范围：01-12、03~04。S/E 前缀（S2 - 05、S01E03）和 Season 2 - 05 里的季号不算。
@@ -307,6 +312,8 @@ def _seasons_in_text(text: str) -> set[int]:
 def _season_number(token: str) -> int:
     if token.isdigit():
         return int(token)
+    if token.startswith("十") and len(token) == 2 and token[1] in _SEASON_WORD:
+        return 10 + _SEASON_WORD[token[1]]
     return _SEASON_WORD.get(token, 1)
 
 
@@ -318,7 +325,8 @@ _RANGE_EPISODE = re.compile(
 )
 # 标题里明确写出的季号。
 _SEASON_MARKER = re.compile(
-    r"(?:第\s*([0-9]{1,2}|[一二三四五六七八九十])\s*[季期]"
+    r"(?:第\s*([0-9]{1,2}|十[一二三四五六七八九]?|[一二三四五六七八九])\s*[季期]"
+    r"|(?<![一二三四五六七八九十\d])([0-9]{1,2}|十[一二三四五六七八九]?|[一二三四五六七八九])\s*期"
     r"|season\s*([0-9]{1,2})"
     r"|([0-9]{1,2})\s*(?:st|nd|rd|th)\s*season"
     r"|(?<![0-9a-z])s([0-9]{1,2})(?![0-9]))",
@@ -328,7 +336,13 @@ _SEASON_MARKER = re.compile(
 
 def parse_episode_range(title: str) -> tuple[int, int] | None:
     """标题里的集数范围，如 01-12、1-24。不是范围就返回空。"""
-    for matched in _RANGE_EPISODE.finditer(title or ""):
+    text = title or ""
+    for matched in _RANGE_EPISODE.finditer(text):
+        prefix = text[:matched.start(1)]
+        if _SEASON_RANGE_PREFIX.search(prefix):
+            continue
+        if prefix and prefix[-1].isalpha() and not _EPISODE_RANGE_MARKER.search(prefix):
+            continue
         first, second = int(matched.group(1)), int(matched.group(2))
         if 0 < first < second <= 999:
             return first, second
@@ -343,9 +357,7 @@ def explicit_season(title: str) -> int | None:
     for token in matched.groups():
         if not token:
             continue
-        if token.isdigit():
-            return int(token)
-        return _SEASON_WORD.get(token, 1)
+        return _season_number(token)
     return None
 
 

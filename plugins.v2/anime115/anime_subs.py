@@ -61,9 +61,15 @@ def is_subtitle_dir(name: str) -> bool:
     return core in SUB_DIR_NAMES
 
 
+_LANG_TAG_TAIL = re.compile(
+    r"(?:[._-](?:sc|tc|chs|cht|zh-cn|zh-tw|zh-hans|zh-hant|gb|big5|jpn|jap|jpsc|jptc))+$",
+    re.IGNORECASE,
+)
+
+
 def episode_of(name: str) -> int:
     """字幕文件名里的集数。认不出返回 0。"""
-    stem = stem_of(name)
+    stem = _LANG_TAG_TAIL.sub("", stem_of(name)).strip()
     parsed = parse_episode(stem)
     if parsed:
         return int(parsed[1])
@@ -146,11 +152,13 @@ def language_suffix(name: str) -> str:
     """字幕的语言码。
 
     Emby 认同目录同主干名的外挂字幕，但没语言码时客户端不一定自动选中文，
-    所以写的时候补上 zh-CN；文件名里写明繁体的按繁体算。
+    所以写的时候补上 zh-CN；文件名里写明繁体的按繁体算（简繁双语仍按 zh-CN）。
     """
     text = (name or "").lower()
-    if re.search(r"(?:^|[.\[\s_-])(?:tc|zh-tw)(?:[.\]\s_-]|$)", text) or any(
-        word in text for word in ("繁体", "繁體", "big5", "cht", "繁")
+    if "简繁" in text or "簡繁" in text:
+        return "zh-CN"
+    if re.search(r"(?:^|[.\[\s_-])(?:tc|jptc|cht|zh-tw|zh-hant|big5)(?:[.\]\s_-]|$)", text) or any(
+        word in text for word in ("繁体", "繁體", "繁中", "繁日")
     ):
         return "zh-TW"
     return "zh-CN"
@@ -180,20 +188,25 @@ def unpack(data: bytes, name: str) -> bytes:
         return data
     try:
         with zipfile.ZipFile(io.BytesIO(data)) as archive:
-            for entry in archive.namelist():
-                if entry.endswith("/"):
+            for info in archive.infolist():
+                if info.is_dir():
                     continue
-                if suffix_of(entry) in SUB_SUFFIXES:
-                    return archive.read(entry)
-    except (zipfile.BadZipFile, OSError, RuntimeError):
-        return data
-    return data
+                if suffix_of(info.filename) in SUB_SUFFIXES:
+                    if info.file_size > MAX_SUB_BYTES:
+                        raise ValueError(f"压缩包内字幕太大：{info.file_size} 字节")
+                    return archive.read(info.filename)
+    except ValueError:
+        raise
+    except (zipfile.BadZipFile, OSError, RuntimeError) as exc:
+        raise ValueError(f"字幕压缩包损坏：{exc}") from exc
+    raise ValueError("字幕压缩包内没有可用字幕")
 
 
 def fetch_bytes(url: str, timeout: int = 30) -> bytes:
     """按播放地址模板下载文件内容。字幕和视频走同一套 115 直链。
 
     请求要带 UA：115 的下载地址是按 UA 签的，换了 UA 会 403。
+    边流式读取边校验上限，避免异常大文件直接占满内存。
     """
     import httpx
 
@@ -203,14 +216,19 @@ def fetch_bytes(url: str, timeout: int = 30) -> bytes:
             "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
         )
     }
+    chunks = []
+    total = 0
     with httpx.Client(timeout=timeout, follow_redirects=True) as client:
-        response = client.get(url, headers=headers)
-        response.raise_for_status()
-        data = response.content
+        with client.stream("GET", url, headers=headers) as response:
+            response.raise_for_status()
+            for chunk in response.iter_bytes():
+                total += len(chunk)
+                if total > MAX_SUB_BYTES:
+                    raise ValueError(f"字幕太大：超过 {MAX_SUB_BYTES} 字节")
+                chunks.append(chunk)
+    data = b"".join(chunks)
     if not data:
         raise ValueError("字幕内容是空的")
-    if len(data) > MAX_SUB_BYTES:
-        raise ValueError(f"字幕太大：{len(data)} 字节")
     return data
 
 

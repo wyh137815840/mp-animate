@@ -141,7 +141,8 @@ def classify_request(
     if _via_cloudflare(safe_headers):
         return False, "cloudflare"
     mark = _header(safe_headers, "x-anime115-net").lower()
-    if mark == "lan":
+    peer = _parse_ip(peer_ip)
+    if mark == "lan" and (peer is None or _is_private(peer)):
         return True, "header"
     if mark in _WAN_HEADER:
         return False, "header"

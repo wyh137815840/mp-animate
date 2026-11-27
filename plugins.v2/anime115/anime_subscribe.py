@@ -119,7 +119,7 @@ def _inactive(state) -> bool:
 
 def _is_movie(value) -> bool:
     text = str(value or "").strip()
-    return text.casefold() in _MOVIE or text == "电影"
+    return text.casefold() in _MOVIE or "电影" in text or "電影" in text
 
 
 def _from_anime_source(row: dict) -> bool:
@@ -207,7 +207,7 @@ def parse_cap_overrides(text: str) -> dict:
     result = {}
     for line in str(text or "").splitlines():
         row = line.strip()
-        if not row or "=" not in row:
+        if not row or row.startswith("#") or "=" not in row:
             continue
         name, _, tail = row.partition("=")
         show = name.strip()

@@ -233,9 +233,22 @@ def select_one(
             pack = parse_episode_range(torrent.title)
             if pack is None:
                 head = _head_episode(torrent.title)
-                if head:
+                if head and not _NOT_EPISODE_PACK.search(torrent.title or ""):
                     # 集数粘在标题末尾（如「…传说04」），按单集收。
-                    season = int(show.season or 1)
+                    stated = explicit_season(torrent.title)
+                    season = stated or int(show.season or 1)
+                    if show.season and season != show.season:
+                        notes.append({"show": show.keyword, "title": torrent.title, "reason": "季数不对"})
+                        continue
+                    progress = options.bounds_of(show, season) if options.bounds_of else None
+                    if progress is not None:
+                        count, last_aired = progress
+                        if count and head > count:
+                            notes.append({"show": show.keyword, "title": torrent.title, "reason": "超出季集数"})
+                            continue
+                        if show.airing and last_aired is not None and head > last_aired:
+                            notes.append({"show": show.keyword, "title": torrent.title, "reason": "尚未播出"})
+                            continue
                     pick = Pick(show.keyword, season, head, torrent, score)
                     current = best.get((season, head))
                     if current is None or _better(pick, current):
@@ -243,7 +256,14 @@ def select_one(
                     continue
                 # 标题里没有集数标记的整季包：包里每一集的文件名带集数，整理时再拆。
                 if _is_season_pack(torrent.title) or _is_big_pack(torrent, options):
-                    season = int(show.season or 1)
+                    if not options.allow_batch:
+                        notes.append({"show": show.keyword, "title": torrent.title, "reason": "合集"})
+                        continue
+                    stated = explicit_season(torrent.title)
+                    season = stated or int(show.season or 1)
+                    if show.season and season != show.season:
+                        notes.append({"show": show.keyword, "title": torrent.title, "reason": "季数不对"})
+                        continue
                     pick = Pick(show.keyword, season, 0, torrent, score, pack=(0, 0))
                     current = packs.get((season, 0))
                     if current is None or _better(pick, current):
@@ -351,6 +371,8 @@ def _head_episode(title: str) -> int:
     """标题第一段末尾的集数。认不出就返回 0。"""
     head = (title or "").split("|")[0]
     head = re.sub(r"[\[\]【】()（）]", " ", head).strip()
+    if re.search(r"(?:season|vol(?:ume)?|第)\s*\.?\s*\d{1,2}\s*$", head, re.IGNORECASE):
+        return 0
     matched = _HEAD_EPISODE.search(head)
     if not matched:
         return 0

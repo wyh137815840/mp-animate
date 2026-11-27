@@ -65,6 +65,7 @@ def propose(nodes: list[Node], roots: list[str], min_bytes: int) -> list[Proposa
         by_parent.setdefault(parent_path(path), []).append(node)
     proposals = []
     lifted = set()
+    planned_dests: set[str] = set()
     for path, node in by_path.items():
         if not node.is_dir or path in roots:
             continue
@@ -78,7 +79,8 @@ def propose(nodes: list[Node], roots: list[str], min_bytes: int) -> list[Proposa
             continue
         for item in by_parent.get(norm(child.path), []):
             dest = join_path(path, item.name)
-            proposals.append(_classify(item, dest, by_path, min_bytes, "同名包装目录上提"))
+            proposal = _classify(item, dest, by_path, min_bytes, "同名包装目录上提", planned_dests)
+            proposals.append(proposal)
             lifted.add(norm(item.path))
     for node in nodes:
         path = norm(node.path)
@@ -93,11 +95,11 @@ def propose(nodes: list[Node], roots: list[str], min_bytes: int) -> list[Proposa
                 proposals.append(Proposal("uncertain", path, "", "有多个 Season 目录", node))
             continue
         dest = join_path(seasons[0].path, node.name)
-        proposals.append(_classify(node, dest, by_path, min_bytes, "抬进已有 Season"))
+        proposals.append(_classify(node, dest, by_path, min_bytes, "抬进已有 Season", planned_dests))
     return proposals
 
 
-def apply_proposals(proposals: list[Proposal], session, apply: bool, limit: int) -> int:
+def apply_proposals(proposals: list[Proposal], session, apply: bool, limit: int, gap_seconds: int = 0) -> int:
     """没有安全移动时什么都不做。有的话只移动安全的那些。"""
     safe = [item for item in proposals if item.kind == "ok_eligible_non_collision" and item.node is not None]
     if not safe or not apply:
@@ -106,6 +108,8 @@ def apply_proposals(proposals: list[Proposal], session, apply: bool, limit: int)
     for item in safe:
         if moved >= limit:
             break
+        if moved and gap_seconds > 0 and hasattr(session, "sleep"):
+            session.sleep(gap_seconds)
         try:
             ok = wait_call(
                 getattr(session, "cancel", None),
@@ -121,17 +125,25 @@ def apply_proposals(proposals: list[Proposal], session, apply: bool, limit: int)
     return moved
 
 
-def _classify(node: Node, dest: str, by_path: dict, min_bytes: int, reason: str) -> Proposal:
+def _classify(node: Node, dest: str, by_path: dict, min_bytes: int, reason: str, planned_dests: set[str] | None = None) -> Proposal:
     path = norm(node.path)
-    if not _is_media(node, min_bytes) and not (node.is_dir and _folded(node.name) == _folded(name_of(parent_path(path)))):
-        if _is_preview(node) or (not node.is_dir and not _is_sidecar(node) and not _is_video(node)):
+    if node.is_dir:
+        is_same_wrapper = _folded(node.name) == _folded(name_of(parent_path(path)))
+        is_season = _season_number(node.name) is not None
+        if not (is_same_wrapper or is_season):
+            return Proposal("skip", path, dest, "不移动非季子目录", node)
+    if not _is_media(node, min_bytes) and not node.is_dir:
+        if _is_preview(node) or (not _is_sidecar(node) and not _is_video(node)):
             return Proposal("skip", path, dest, "不是要搬的视频或字幕", node)
-        if not node.is_dir and _is_video(node) and node.size and node.size < min_bytes:
+        if _is_video(node) and node.size and node.size < min_bytes:
             return Proposal("skip", path, dest, "体积过小", node)
     if not node.is_dir and not _is_video(node) and not _is_sidecar(node):
         return Proposal("skip", path, dest, "不是视频或字幕", node)
-    if norm(dest) in by_path:
+    norm_dest = norm(dest)
+    if norm_dest in by_path or (planned_dests is not None and norm_dest in planned_dests):
         return Proposal("collision", path, dest, "目标已存在", node)
+    if planned_dests is not None:
+        planned_dests.add(norm_dest)
     return Proposal("ok_eligible_non_collision", path, dest, reason, node)
 
 

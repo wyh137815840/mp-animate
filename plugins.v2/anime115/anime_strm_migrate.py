@@ -10,14 +10,16 @@ from __future__ import annotations
 from pathlib import Path
 
 OLD_PREFIX = "https://mp.yuanhot.top"
+OLD_PORT_PREFIX = "https://mp.yuanhot.top:443"
 NEW_PREFIX = "https://mp.yuanhot.top:8443"
 
 
 def normalize_url(text: str) -> str:
     """返回迁移后的 strm 内容。已经是 :8443 或内网地址的原样返回。"""
     url = (text or "").strip()
-    if url.startswith(OLD_PREFIX + "/") or url.startswith(OLD_PREFIX + "?"):
-        return NEW_PREFIX + url[len(OLD_PREFIX):]
+    for prefix in (OLD_PORT_PREFIX, OLD_PREFIX):
+        if url.startswith(prefix + "/") or url.startswith(prefix + "?"):
+            return NEW_PREFIX + url[len(prefix):]
     return url
 
 
@@ -26,19 +28,24 @@ def migrate(root: str | Path, dry_run: bool = False) -> dict:
     root_path = Path(root)
     changed = total = 0
     changed_paths: list[str] = []
+    if not root_path.exists():
+        return {"total": 0, "changed": 0, "dry_run": dry_run, "paths": []}
     for path in sorted(root_path.rglob("*.strm")):
         total += 1
         try:
             old = path.read_text(encoding="utf-8").strip()
-        except OSError:
+        except (OSError, UnicodeDecodeError):
             continue
         new = normalize_url(old)
         if new == old:
             continue
+        if not dry_run:
+            try:
+                path.write_text(new + "\n", encoding="utf-8")
+            except OSError:
+                continue
         changed += 1
         changed_paths.append(str(path))
-        if not dry_run:
-            path.write_text(new + "\n", encoding="utf-8")
     return {"total": total, "changed": changed, "dry_run": dry_run, "paths": changed_paths}
 
 
