@@ -24,6 +24,7 @@ from anime115.anime_dmhy import SearchOptions  # noqa: E402
 from anime115.anime_jobs import (  # noqa: E402
     JobConfig,
     JobStopped,
+    _resolve_episode,
     new_task,
     run_daily,
     run_flatten,
@@ -146,7 +147,12 @@ class AnimeService:
         """收到 MP Webhook 时 0ms 唤醒订阅增量检查。"""
         self.wake_watch.set()
 
-    def _build_job_config(self, season_caps: dict | None = None, max_submit: int | None = None) -> JobConfig:
+    def _build_job_config(
+        self,
+        season_caps: dict | None = None,
+        max_submit: int | None = None,
+        organize_backoff: bool | None = None,
+    ) -> JobConfig:
         prefer = [s.strip() for s in self.cfg.fansub_prefer.split(",") if s.strip()]
         roots = [
             line.strip()
@@ -185,7 +191,7 @@ class AnimeService:
             public_hosts=self.cfg.public_hosts,
             skip_owned=self.cfg.skip_owned,
             subtitle_enabled=self.cfg.subtitle_enabled,
-            organize_backoff=self.cfg.organize_backoff,
+            organize_backoff=self.cfg.organize_backoff if organize_backoff is None else organize_backoff,
             season_caps=season_caps or {},
         )
 
@@ -296,7 +302,11 @@ class AnimeService:
             tasks = self.store.load_tasks(active_only=False)
             seen = self.store.load_seen()
             _, _, caps, _ = self.watcher.load_all(self.cfg.watchlist, self.cfg.season_cap_overrides)
-            job_cfg = self._build_job_config(season_caps=caps)
+            in_turbo = time.monotonic() < self._turbo_until
+            job_cfg = self._build_job_config(
+                season_caps=caps,
+                organize_backoff=False if in_turbo else self.cfg.organize_backoff,
+            )
             session = self._session()
             try:
                 result = run_organize(tasks, session, job_cfg, report=self._report, seen=seen)
@@ -507,14 +517,25 @@ class AnimeService:
                 continue
             missing = []
             for s_no, ep_no in airing_pairs:
-                if show.season and s_no != show.season:
+                resolved_s, resolved_ep = _resolve_episode(
+                    show.keyword, s_no, show.season or s_no, ep_no, caps
+                )
+                if show.season and resolved_s != show.season:
                     continue
-                ep_key = f"{show.keyword}|{s_no}|{ep_no}"
-                prev_hash = seen_eps.get(ep_key, "")
-                prev = seen_hashes.get(prev_hash, {}) if prev_hash else {}
-                if prev and prev.get("status") not in ("failed", "no_pack", "empty_pack"):
+                candidate_keys = [f"{show.keyword}|{resolved_s}|{resolved_ep}"]
+                if (resolved_s, resolved_ep) != (s_no, ep_no):
+                    candidate_keys.append(f"{show.keyword}|{s_no}|{ep_no}")
+                already_seen = False
+                for ep_key in candidate_keys:
+                    prev_hash = seen_eps.get(ep_key, "")
+                    prev = seen_hashes.get(prev_hash, {}) if prev_hash else {}
+                    if prev and prev.get("status") not in ("failed", "no_pack", "empty_pack"):
+                        already_seen = True
+                        break
+                if already_seen:
                     continue
-                missing.append((s_no, ep_no))
+                if (resolved_s, resolved_ep) not in missing:
+                    missing.append((resolved_s, resolved_ep))
             if missing:
                 due_shows.append(show)
                 due_labels.append(f"{show.keyword} ({','.join(f'S{s:02d}E{e:02d}' for s, e in missing)})")

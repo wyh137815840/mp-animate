@@ -448,5 +448,240 @@ class RoadmapP0P1ImprovementsTest(unittest.TestCase):
                 svc.stop()
 
 
+class ReviewFixesB1242a1Test(unittest.TestCase):
+    def test_h1_turbo_window_disables_organize_backoff(self):
+        import time
+        from anime115.anime_jobs import Node
+        from standalone.runner import AnimeService
+
+        class _Sess:
+            def check_login(self):
+                return True
+
+            def list_offline(self, page=1):
+                if page > 1:
+                    return {"tasks": [], "page_count": 1}
+                return {
+                    "tasks": [{"info_hash": "b" * 40, "status": 2, "name": "TurboShow", "file_id": "101"}],
+                    "page_count": 1,
+                }
+
+            def list_dir(self, path):
+                if path == "/离线下载/动漫/20261129":
+                    return [Node("/离线下载/动漫/20261129/Other", "Other", True)]
+                return []
+
+            def sleep(self, _s):
+                pass
+
+            def close(self):
+                pass
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = ServiceConfig.load(
+                env={
+                    "ANIME115_DATA_DIR": tmp,
+                    "ANIME115_DB_PATH": str(Path(tmp) / "a.db"),
+                    "ORGANIZE_BACKOFF": "true",
+                    "DRY_RUN": "false",
+                    "LIBRARY_ROOT": "/动漫",
+                }
+            )
+            svc = AnimeService(cfg)
+            try:
+                svc.watcher.load_all = lambda *a, **kw: ([], [], {}, [])
+                svc._session = lambda: _Sess()
+                svc.store.save_tasks([
+                    {
+                        "infohash": "b" * 40,
+                        "show": "TurboShow",
+                        "season": 1,
+                        "episode": 1,
+                        "inbox": "/离线下载/动漫/20261129",
+                        "status": "submitted",
+                    }
+                ])
+
+                # Turbo 激活期间：首次 leave 不设退避，下一轮仍纳入 work
+                svc._turbo_until = time.monotonic() + 300
+                res1 = svc.execute_organize()
+                self.assertTrue(res1["ok"])
+                self.assertEqual(len(res1["moves"]), 1)
+                saved1 = svc.store.load_tasks()[0]
+                self.assertNotIn("next_organize_at", saved1)
+                self.assertNotIn("organize_backoff_count", saved1)
+                self.assertEqual(svc.store.due_pending_task_count(), 1)
+
+                res2 = svc.execute_organize()
+                self.assertTrue(res2["ok"])
+                self.assertEqual(len(res2["moves"]), 1)
+
+                # Turbo 结束后的空闲轮：按 cfg.organize_backoff 正常生效并跳过冷却期
+                svc._turbo_until = 0.0
+                res3 = svc.execute_organize()
+                self.assertTrue(res3["ok"])
+                self.assertEqual(len(res3["moves"]), 1)
+                saved3 = svc.store.load_tasks()[0]
+                self.assertEqual(saved3["organize_backoff_count"], 1)
+                self.assertGreater(saved3["next_organize_at"], time.time())
+                self.assertEqual(svc.store.due_pending_task_count(), 0)
+
+                res4 = svc.execute_organize()
+                self.assertTrue(res4["ok"])
+                self.assertEqual(res4["moves"], [])
+
+                # 再次进入 turbo：即使任务带有冷却时间戳，也不因退避跳过
+                svc._turbo_until = time.monotonic() + 300
+                res5 = svc.execute_organize()
+                self.assertTrue(res5["ok"])
+                self.assertEqual(len(res5["moves"]), 1)
+            finally:
+                svc.stop()
+
+    def test_m1_organize_exception_branch_applies_backoff(self):
+        import time
+        from unittest.mock import patch
+        import anime115.anime_jobs as anime_jobs
+        from anime115.anime_jobs import JobConfig, run_organize
+
+        class _Sess:
+            def check_login(self):
+                return True
+
+            def list_offline(self, page=1):
+                if page > 1:
+                    return {"tasks": [], "page_count": 1}
+                return {
+                    "tasks": [{"info_hash": "c" * 40, "status": 2, "name": "CrashShow", "file_id": "202"}],
+                    "page_count": 1,
+                }
+
+            def list_dir(self, _path):
+                return []
+
+            def sleep(self, _s):
+                pass
+
+        tasks = [
+            {
+                "infohash": "c" * 40,
+                "show": "CrashShow",
+                "season": 1,
+                "episode": 1,
+                "inbox": "/离线下载/动漫/20261129",
+                "status": "submitted",
+            }
+        ]
+        cfg = JobConfig(dry_run=False, library_root="/动漫", organize_backoff=True)
+        with patch.object(anime_jobs, "_organize_one", side_effect=RuntimeError("boom")):
+            before = time.time()
+            res1 = run_organize(tasks, _Sess(), cfg)
+            self.assertTrue(res1["ok"])
+            self.assertEqual(len(res1["moves"]), 1)
+            self.assertEqual(res1["moves"][0]["reason"], "整理失败")
+            self.assertEqual(tasks[0]["organize_backoff_count"], 1)
+            self.assertGreaterEqual(tasks[0]["next_organize_at"], before + 590)
+
+            # 冷却期内不再重复触发异常任务
+            res2 = run_organize(tasks, _Sess(), cfg)
+            self.assertTrue(res2["ok"])
+            self.assertEqual(res2["moves"], [])
+
+            # 冷却期到期后再次异常，退避计数递增且步长拉长（第二步 1800s）
+            tasks[0]["next_organize_at"] = 0
+            before2 = time.time()
+            res3 = run_organize(tasks, _Sess(), cfg)
+            self.assertTrue(res3["ok"])
+            self.assertEqual(tasks[0]["organize_backoff_count"], 2)
+            self.assertGreaterEqual(tasks[0]["next_organize_at"], before2 + 1790)
+
+    def test_m2_airing_cross_season_absolute_episode_resolution(self):
+        from anime115.anime_names import Show
+        from standalone.runner import AnimeService
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = ServiceConfig.load(env={"ANIME115_DATA_DIR": tmp, "ANIME115_DB_PATH": str(Path(tmp) / "a.db")})
+            svc = AnimeService(cfg)
+            try:
+                show_s1 = Show(keyword="我推的孩子", tmdb_id=203737, season=1)
+                show_s3 = Show(keyword="我推的孩子", tmdb_id=203737, season=3)
+                caps = {
+                    ("我推的孩子", 1): 11,
+                    ("我推的孩子", 2): 13,
+                    ("我推的孩子", 3): 11,
+                }
+                svc.watcher.load_all = lambda *a, **kw: ([show_s1, show_s3], [], caps, [])
+                # TMDB 合并为单季并报 S1E29（11 + 13 + 5 => S3E5）
+                svc.tmdb.airing_episodes_today = lambda tid, moment=None: [(1, 29)] if tid == 203737 else []
+
+                triggered = []
+                svc.run_shows_now = lambda shows, c, trigger="daily": (
+                    triggered.append(([(s.keyword, s.season) for s in shows], trigger))
+                    or {"ok": True, "submitted": []}
+                )
+
+                # 未入库时：应换算成 S03E05 并仅命中第 3 季订阅，不漏抢也不误触第 1 季
+                res1 = svc.check_airing_once()
+                self.assertTrue(res1["ok"])
+                self.assertEqual(res1["airing_due"], ["我推的孩子 (S03E05)"])
+                self.assertEqual(triggered, [([("我推的孩子", 3)], "airing_turbo")])
+
+                # 已以换算后的键 我推的孩子|3|5 入库时：应正确匹配 seen，不误判 missing、不重复搜
+                triggered.clear()
+                svc.store.save_seen({
+                    "hashes": {"d" * 40: {"status": "moved"}},
+                    "episodes": {"我推的孩子|3|5": "d" * 40},
+                })
+                res2 = svc.check_airing_once()
+                self.assertTrue(res2["ok"])
+                self.assertEqual(res2["airing_due"], [])
+                self.assertEqual(triggered, [])
+            finally:
+                svc.stop()
+
+    def test_l1_cached_organize_session_ensure_dir_invalidates_parent(self):
+        from anime115.anime_jobs import Node, _CachedOrganizeSession
+
+        list_calls = []
+
+        class _Inner:
+            def __init__(self):
+                self.tree = {
+                    "/动漫": [],
+                    "/动漫/番剧": [],
+                }
+
+            def list_dir(self, path):
+                list_calls.append(path)
+                return list(self.tree.get(path, []))
+
+            def ensure_dir(self, path):
+                self.tree["/动漫"] = [Node("/动漫/番剧", "番剧", True)]
+                self.tree["/动漫/番剧"] = [Node("/动漫/番剧/Season 01", "Season 01", True)]
+                self.tree[path] = []
+                return Node(path, "Season 01", True)
+
+        inner = _Inner()
+        cached = _CachedOrganizeSession(inner)
+
+        # 预热父级与祖父级目录缓存
+        self.assertEqual(cached.list_dir("/动漫"), [])
+        self.assertEqual(cached.list_dir("/动漫/番剧"), [])
+        # 命中缓存不增加底层调用
+        self.assertEqual(cached.list_dir("/动漫/番剧"), [])
+        self.assertEqual(list_calls.count("/动漫/番剧"), 1)
+        self.assertEqual(list_calls.count("/动漫"), 1)
+
+        # 新建子目录后，父级（及连带建出的上级）list_dir 缓存均应失效并重新读取
+        cached.ensure_dir("/动漫/番剧/Season 01")
+        parent_entries = cached.list_dir("/动漫/番剧")
+        self.assertEqual([n.name for n in parent_entries], ["Season 01"])
+        self.assertEqual(list_calls.count("/动漫/番剧"), 2)
+
+        grandparent_entries = cached.list_dir("/动漫")
+        self.assertEqual([n.name for n in grandparent_entries], ["番剧"])
+        self.assertEqual(list_calls.count("/动漫"), 2)
+
+
 if __name__ == "__main__":
     unittest.main()

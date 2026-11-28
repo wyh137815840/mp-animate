@@ -607,6 +607,13 @@ def run_daily(shows, session, entries_of, seen, now: datetime, config: JobConfig
 _ORGANIZE_BACKOFF_STEPS = (600, 1800, 7200, 21600, 43200)
 
 
+def _apply_organize_backoff(task: dict) -> None:
+    cnt = int(task.get("organize_backoff_count") or 0) + 1
+    task["organize_backoff_count"] = cnt
+    delay = _ORGANIZE_BACKOFF_STEPS[min(cnt - 1, len(_ORGANIZE_BACKOFF_STEPS) - 1)]
+    task["next_organize_at"] = time.time() + delay
+
+
 class _CachedOrganizeSession:
     """单轮整理内的目录列表读缓存，避免同一批任务反复列相同的收件箱子目录。"""
 
@@ -635,7 +642,7 @@ class _CachedOrganizeSession:
 
     def ensure_dir(self, path: str):
         res = self._inner.ensure_dir(path)
-        self._invalidate(path)
+        self._invalidate(path, parent_path(path))
         return res
 
     def delete_dir(self, path: str):
@@ -728,6 +735,8 @@ def run_organize(tasks, session, config: JobConfig, report=None, seen=None) -> d
         except JobStopped:
             return _organize_status(config, [*pending, *moves], stopped=True, dirty=True, tasks=tasks, seen=seen)
         except Exception:
+            if config.organize_backoff and not config.dry_run:
+                _apply_organize_backoff(task)
             moves.append({"action": "leave", "reason": "整理失败", "task": task.get("infohash"), "nodes": []})
             _tell(report, job="organize", phase="running", dry_run=config.dry_run, index=index, total=len(work), current=task.get("title") or task.get("show") or "", result="整理失败", organized=organized, skipped=skipped, failed=failed + 1)
             failed += 1
@@ -742,17 +751,11 @@ def run_organize(tasks, session, config: JobConfig, report=None, seen=None) -> d
             elif last.get("reason") in {"建不了目标目录", "移动失败", "整理失败"}:
                 failed += 1
                 if config.organize_backoff and not config.dry_run:
-                    cnt = int(task.get("organize_backoff_count") or 0) + 1
-                    task["organize_backoff_count"] = cnt
-                    delay = _ORGANIZE_BACKOFF_STEPS[min(cnt - 1, len(_ORGANIZE_BACKOFF_STEPS) - 1)]
-                    task["next_organize_at"] = time.time() + delay
+                    _apply_organize_backoff(task)
             else:
                 skipped += 1
                 if config.organize_backoff and not config.dry_run and task.get("status") not in (_ORGANIZE_DONE | _ORGANIZE_DEAD | _ORGANIZE_EMPTY):
-                    cnt = int(task.get("organize_backoff_count") or 0) + 1
-                    task["organize_backoff_count"] = cnt
-                    delay = _ORGANIZE_BACKOFF_STEPS[min(cnt - 1, len(_ORGANIZE_BACKOFF_STEPS) - 1)]
-                    task["next_organize_at"] = time.time() + delay
+                    _apply_organize_backoff(task)
             _tell(
                 report,
                 job="organize",
