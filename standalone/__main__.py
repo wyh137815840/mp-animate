@@ -37,7 +37,7 @@ def main(argv: list[str] | None = None) -> int:
     mig_p.add_argument("--mp-db", required=True, help="MoviePilot user.db 路径")
 
     run_p = sub.add_parser("run", help="单次同步运行指定作业")
-    run_p.add_argument("job", choices=["daily", "organize", "flatten", "strm", "split", "subtitles", "sync_subs"])
+    run_p.add_argument("job", choices=["daily", "organize", "flatten", "strm", "split", "subtitles", "airing", "backup", "sync_subs"])
     run_p.add_argument("--root", default="")
 
     args = parser.parse_args(argv)
@@ -59,6 +59,8 @@ def main(argv: list[str] | None = None) -> int:
                 "strm": lambda: svc.execute_strm(args.root),
                 "split": lambda: svc.execute_split(args.root),
                 "subtitles": lambda: svc.execute_subtitles(args.root),
+                "airing": svc.check_airing_once,
+                "backup": svc.execute_backup,
                 "sync_subs": svc.check_subscriptions_once,
             }
             res = dispatch[args.job]()

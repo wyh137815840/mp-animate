@@ -343,5 +343,110 @@ class SubtitleBackfillTest(unittest.TestCase):
                 svc.stop()
 
 
+class RoadmapP0P1ImprovementsTest(unittest.TestCase):
+    def test_organize_cache_and_exponential_backoff(self):
+        from anime115.anime_jobs import JobConfig, Node, run_organize
+
+        list_calls = []
+
+        class _Sess:
+            def check_login(self):
+                return True
+
+            def list_offline(self, page=1):
+                if page > 1:
+                    return {"tasks": [], "page_count": 1}
+                return {"tasks": [{"info_hash": "a" * 40, "status": 2, "name": "MissingShow", "file_id": "999"}], "page_count": 1}
+
+            def list_dir(self, path):
+                list_calls.append(path)
+                if path == "/离线下载/动漫/20261128":
+                    return [Node("/离线下载/动漫/20261128/DirA", "DirA", True)]
+                return []
+
+            def sleep(self, _s):
+                pass
+
+        tasks = [{"infohash": "a" * 40, "show": "MissingShow", "season": 1, "episode": 1, "inbox": "/离线下载/动漫/20261128", "status": "submitted"}]
+        cfg = JobConfig(dry_run=False, library_root="/动漫", organize_backoff=True)
+        res1 = run_organize(tasks, _Sess(), cfg)
+        self.assertTrue(res1["ok"])
+        self.assertEqual(tasks[0]["organize_backoff_count"], 1)
+        self.assertGreater(tasks[0]["next_organize_at"], 0)
+        calls_after_first = len(list_calls)
+
+        # 冷却期内再次调用 run_organize，应直接跳过，不再探目录
+        res2 = run_organize(tasks, _Sess(), cfg)
+        self.assertTrue(res2["ok"])
+        self.assertEqual(res2["moves"], [])
+        self.assertEqual(len(list_calls), calls_after_first)
+
+    def test_18_char_pickcode_and_api_token_auth(self):
+        from standalone.play import is_valid_pickcode, verify_api_token
+
+        # 兼容 17 位与 18 位 pickcode
+        self.assertTrue(is_valid_pickcode("ayh5lcchofu1ghfcl"))
+        self.assertTrue(is_valid_pickcode("fbircktbdn5oe8wsmo"))
+        self.assertFalse(is_valid_pickcode("bad"))
+        self.assertFalse(is_valid_pickcode("fbircktbdn5oe8ws-!"))
+
+        # 未配置令牌时放行；配置令牌后校验 X-API-Key / Bearer / query token
+        self.assertTrue(verify_api_token("", {}))
+        self.assertFalse(verify_api_token("secret-token-123", {}))
+        self.assertFalse(verify_api_token("secret-token-123", {"X-API-Key": "wrong"}))
+        self.assertTrue(verify_api_token("secret-token-123", {"X-API-Key": "secret-token-123"}))
+        self.assertTrue(verify_api_token("secret-token-123", {"Authorization": "Bearer secret-token-123"}))
+        self.assertTrue(verify_api_token("secret-token-123", {}, query_token="secret-token-123"))
+
+    def test_sqlite_online_backup_and_pruning(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = StateStore(Path(tmp) / "anime115.db")
+            store.set_kv("hello", "world")
+            bdir = Path(tmp) / "backup"
+            bdir.mkdir()
+            # 预先放 3 个旧快照测试 keep=2 滚动清理
+            for old_day in ("20261120", "20261121", "20261122"):
+                (bdir / f"anime115-{old_day}.db").write_bytes(b"old")
+            res = store.backup_db(bdir, keep=2)
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["kept"], 2)
+            self.assertEqual(res["pruned"], 2)
+            self.assertTrue(Path(res["path"]).is_file())
+            # 确认备份库可读且内容完整
+            conn = sqlite3.connect(res["path"])
+            try:
+                val = conn.execute("SELECT value FROM kv WHERE key='hello'").fetchone()[0]
+                self.assertEqual(json.loads(val), "world")
+            finally:
+                conn.close()
+
+    def test_airing_schedule_turbo_poller(self):
+        from anime115.anime_names import Show
+        from standalone.runner import AnimeService
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = ServiceConfig.load(env={"ANIME115_DATA_DIR": tmp, "ANIME115_DB_PATH": str(Path(tmp) / "a.db")})
+            svc = AnimeService(cfg)
+            try:
+                s1 = Show(keyword="今天开播番", tmdb_id=1001, season=1)
+                s2 = Show(keyword="已抓完番", tmdb_id=1002, season=1)
+                svc.watcher.load_all = lambda *a, **kw: ([s1, s2], [], {}, [])
+                svc.tmdb.airing_episodes_today = lambda tid, moment=None: [(1, 8)] if tid in (1001, 1002) else []
+                # 标记 s2 的 S01E08 已入库
+                svc.store.save_seen({
+                    "hashes": {"f" * 40: {"status": "moved"}},
+                    "episodes": {"已抓完番|1|8": "f" * 40},
+                })
+                triggered = []
+                svc.run_shows_now = lambda shows, caps, trigger="daily": (
+                    triggered.append(([s.keyword for s in shows], trigger)) or {"ok": True, "submitted": []}
+                )
+                res = svc.check_airing_once()
+                self.assertTrue(res["ok"])
+                self.assertEqual(triggered, [(["今天开播番"], "airing_turbo")])
+            finally:
+                svc.stop()
+
+
 if __name__ == "__main__":
     unittest.main()

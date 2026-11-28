@@ -11,7 +11,7 @@ from fastapi.responses import JSONResponse, RedirectResponse, Response
 
 from . import __version__
 from .config import ServiceConfig
-from .play import redirect_location, sign_user_agent
+from .play import is_valid_pickcode, redirect_location, sign_user_agent, verify_api_token
 from .runner import AnimeService
 
 log = logging.getLogger("anime115.app")
@@ -31,28 +31,43 @@ def create_app(config: ServiceConfig | None = None, start_loops: bool = True) ->
     app = FastAPI(title="Anime115 Standalone", version=__version__, lifespan=lifespan)
     app.state.service = service
 
+    def _check_auth(request: Request) -> JSONResponse | None:
+        if not verify_api_token(cfg.api_token, dict(request.headers), request.query_params.get("token") or ""):
+            return JSONResponse({"ok": False, "error": "unauthorized"}, status_code=401)
+        return None
+
     @app.get("/health")
     def health():
         return {
             "ok": True,
             "version": __version__,
             "pending_tasks": service.store.pending_task_count(),
+            "due_tasks": service.store.due_pending_task_count(),
             "known_subscriptions": len(service._known_sub_keys) if service._known_sub_keys is not None else 0,
             "sources": service.sources.breaker.snapshot(),
         }
 
     @app.get("/status")
-    def status():
+    def status(request: Request):
+        denied = _check_auth(request)
+        if denied is not None:
+            return denied
         return service.status_snapshot()
 
     @app.post("/webhook/mp")
     async def mp_webhook(request: Request):
         """接收 MoviePilot 事件推送，0ms 触发新订阅增量搜片。"""
+        denied = _check_auth(request)
+        if denied is not None:
+            return denied
         service.trigger_webhook()
         return {"ok": True, "message": "triggered"}
 
     @app.post("/run")
-    def run_job(job: str = "daily", root: str = "", sync: bool = False, force: bool = False, limit: int = 200):
+    def run_job(request: Request, job: str = "daily", root: str = "", sync: bool = False, force: bool = False, limit: int = 200):
+        denied = _check_auth(request)
+        if denied is not None:
+            return denied
         mapping = {
             "daily": lambda: service.execute_daily(trigger="api"),
             "organize": service.execute_organize,
@@ -60,6 +75,8 @@ def create_app(config: ServiceConfig | None = None, start_loops: bool = True) ->
             "strm": lambda: service.execute_strm(root),
             "split": lambda: service.execute_split(root),
             "subtitles": lambda: service.execute_subtitles(root, force=force, limit=limit),
+            "airing": service.check_airing_once,
+            "backup": service.execute_backup,
             "sync_subs": service.check_subscriptions_once,
         }
         target = mapping.get(job)
@@ -78,7 +95,7 @@ def create_app(config: ServiceConfig | None = None, start_loops: bool = True) ->
             or request.query_params.get("pc")
             or ""
         ).strip()
-        if not pickcode or not (len(pickcode) == 17 and pickcode.isalnum()):
+        if not is_valid_pickcode(pickcode):
             return Response(content="bad pickcode", status_code=400)
         filename = request.query_params.get("file_name") or request.query_params.get("filename") or ""
         peer = request.client.host if request.client is not None else ""

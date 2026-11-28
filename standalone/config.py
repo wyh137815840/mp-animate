@@ -100,7 +100,13 @@ class ServiceConfig:
     fast_organize_seconds: int = 60
     fast_organize_window_seconds: int = 900
     idle_organize_seconds: int = 600
+    airing_poll_seconds: int = 900
     daily_cron: str = "15 10 * * *"
+    organize_backoff: bool = True
+
+    # 接口安全与数据库热备份
+    api_token: str = ""
+    backup_keep: int = 7
 
     # 多站点启用顺序（逗号分隔）
     sources: list[str] = field(default_factory=lambda: ["anime_garden", "mikan", "nyaa", "acgnx", "dmhy"])
@@ -179,6 +185,10 @@ class ServiceConfig:
             fast_organize_seconds=max(15, _as_int(pick("FAST_ORGANIZE_SECONDS", "fast_organize_seconds", 60), 60)),
             fast_organize_window_seconds=max(60, _as_int(pick("FAST_ORGANIZE_WINDOW_SECONDS", "fast_organize_window_seconds", 900), 900)),
             idle_organize_seconds=max(60, _as_int(pick("IDLE_ORGANIZE_SECONDS", "idle_organize_seconds", 600), 600)),
+            airing_poll_seconds=max(120, _as_int(pick("AIRING_POLL_SECONDS", "airing_poll_seconds", 900), 900)),
             daily_cron=str(pick("DAILY_CRON", "daily_cron", "15 10 * * *")).strip(),
+            organize_backoff=_as_bool(pick("ORGANIZE_BACKOFF", "organize_backoff", True), True),
+            api_token=str(pick("API_TOKEN", "api_token", "")).strip(),
+            backup_keep=max(1, _as_int(pick("BACKUP_KEEP", "backup_keep", 7), 7)),
             sources=sources or ["dmhy"],
         )

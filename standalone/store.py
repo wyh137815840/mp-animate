@@ -135,6 +135,54 @@ class StateStore:
             ).fetchone()
             return int(row[0] if row else 0)
 
+    def due_pending_task_count(self, now: float | None = None) -> int:
+        """统计当前已到期（不在退避冷却中）的待整理任务数。"""
+        ts = time.time() if now is None else float(now)
+        tasks = self.load_tasks(active_only=True)
+        due = 0
+        for t in tasks:
+            if t.get("strm_status") == "failed":
+                due += 1
+                continue
+            if float(t.get("next_organize_at") or 0) <= ts:
+                due += 1
+        return due
+
+    def backup_db(self, backup_dir: str | Path | None = None, keep: int = 7) -> dict:
+        """使用 SQLite 在线 backup API 生成 WAL 安全快照，并按 keep 数量滚动清理旧备份。"""
+        from datetime import datetime
+
+        bdir = Path(backup_dir) if backup_dir else self.db_path.parent / "backup"
+        bdir.mkdir(parents=True, exist_ok=True)
+        stamp = datetime.now().strftime("%Y%m%d")
+        target = bdir / f"{self.db_path.stem}-{stamp}.db"
+        tmp = bdir / f"{target.name}.tmp"
+        with self._lock:
+            src = sqlite3.connect(str(self.db_path), timeout=30, check_same_thread=False)
+            dst = sqlite3.connect(str(tmp), timeout=30, check_same_thread=False)
+            try:
+                src.backup(dst)
+            finally:
+                dst.close()
+                src.close()
+            tmp.replace(target)
+        # 滚动清理超出 keep 数量的旧快照
+        existing = sorted(bdir.glob(f"{self.db_path.stem}-*.db"), key=lambda p: p.name, reverse=True)
+        pruned = 0
+        for old in existing[max(1, int(keep)):]:
+            try:
+                old.unlink()
+                pruned += 1
+            except OSError:
+                pass
+        return {
+            "ok": True,
+            "path": str(target),
+            "bytes": target.stat().st_size,
+            "kept": min(len(existing), max(1, int(keep))),
+            "pruned": pruned,
+        }
+
     def task_counts(self) -> dict[str, int]:
         with self._lock, self._session() as conn:
             rows = conn.execute("SELECT status, COUNT(*) FROM tasks GROUP BY status").fetchall()

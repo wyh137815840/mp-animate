@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hmac
 import ipaddress
 import threading
 import time
@@ -176,6 +177,28 @@ def redirect_location(
     return None
 
 
+def is_valid_pickcode(pickcode: str | None) -> bool:
+    """校验 115 pickcode 格式（兼容 17 位与 18 位字母数字编码）。"""
+    pc = str(pickcode or "").strip()
+    return bool(pc) and 16 <= len(pc) <= 20 and pc.isalnum()
+
+
+def verify_api_token(expected: str, headers: dict[str, str], query_token: str = "") -> bool:
+    """校验接口令牌；未配置 expected 时放行，已配置时支持 X-API-Key / Bearer / query token。"""
+    secret = (expected or "").strip()
+    if not secret:
+        return True
+    norm_headers = {str(k).lower(): str(v) for k, v in (headers or {}).items()}
+    supplied = norm_headers.get("x-api-key", "").strip()
+    if not supplied:
+        auth = norm_headers.get("authorization", "").strip()
+        if auth.lower().startswith("bearer "):
+            supplied = auth[7:].strip()
+    if not supplied:
+        supplied = str(query_token or "").strip()
+    return bool(supplied) and hmac.compare_digest(supplied, secret)
+
+
 class Direct115Resolver:
     """与 Av115Scraper._download_url 一致的 115 直链签名缓存器（600s 缓存，保留原始空 UA）。"""
 
@@ -195,7 +218,7 @@ class Direct115Resolver:
 
     def resolve(self, pickcode: str, user_agent: str | None = "") -> str:
         pc = (pickcode or "").strip().lower()
-        if not pc or not (len(pc) == 17 and pc.isalnum()):
+        if not is_valid_pickcode(pc):
             raise ValueError("bad pickcode")
         ua = sign_user_agent(user_agent)
         key = (pc, ua)

@@ -118,15 +118,18 @@ class AnimeService:
             ("anime115-sub-watch", self._sub_watch_loop),
             ("anime115-organize-loop", self._organize_loop),
             ("anime115-daily-loop", self._daily_cron_loop),
+            ("anime115-airing-watch", self._airing_watch_loop),
         ):
             t = threading.Thread(target=target, name=name, daemon=True)
             t.start()
             self._threads.append(t)
         log.info(
-            "Anime115 独立服务已启动：订阅轮询=%ds，高频整理=%ds，空闲整理=%ds，多源=%s",
+            "Anime115 独立服务已启动：订阅轮询=%ds，高频整理=%ds，空闲整理=%ds，抢更=%ds，退避=%s，多源=%s",
             self.cfg.sub_poll_seconds,
             self.cfg.fast_organize_seconds,
             self.cfg.idle_organize_seconds,
+            self.cfg.airing_poll_seconds,
+            self.cfg.organize_backoff,
             ",".join(self.cfg.sources),
         )
 
@@ -182,6 +185,7 @@ class AnimeService:
             public_hosts=self.cfg.public_hosts,
             skip_owned=self.cfg.skip_owned,
             subtitle_enabled=self.cfg.subtitle_enabled,
+            organize_backoff=self.cfg.organize_backoff,
             season_caps=season_caps or {},
         )
 
@@ -472,6 +476,68 @@ class AnimeService:
         if paths:
             self.emby.start_prewarm(self.cfg.emby_library, paths, cancel=self.cancel)
 
+    def execute_backup(self) -> dict:
+        """执行一次 WAL 安全的 SQLite 在线热备份并滚动清理旧快照。"""
+        res = self.store.backup_db(Path(self.cfg.data_dir) / "backup", keep=self.cfg.backup_keep)
+        if res.get("ok"):
+            self.store.set_kv("last_backup_day", datetime.now().strftime("%Y-%m-%d"))
+            log.info("SQLite 热备份完成：%s (%d bytes, kept=%d)", res["path"], res["bytes"], res["kept"])
+        return res
+
+    def check_airing_once(self) -> dict:
+        """按 TMDB 放送时间表抢更：仅对今日/昨日刚开播且尚未入库的订阅番剧做精准多源检索。"""
+        try:
+            shows, _, caps, _ = self.watcher.load_all(self.cfg.watchlist, self.cfg.season_cap_overrides)
+        except Exception as exc:
+            log.warning("抢更检查读取订阅失败：%s", exc)
+            return {"ok": False, "error": str(exc)}
+
+        seen = self.store.load_seen()
+        seen_eps = seen.get("episodes") or {}
+        seen_hashes = seen.get("hashes") or {}
+        due_shows: list[Show] = []
+        due_labels: list[str] = []
+        moment = datetime.now().astimezone()
+
+        for show in shows:
+            if not show.tmdb_id:
+                continue
+            airing_pairs = self.tmdb.airing_episodes_today(show.tmdb_id, moment)
+            if not airing_pairs:
+                continue
+            missing = []
+            for s_no, ep_no in airing_pairs:
+                if show.season and s_no != show.season:
+                    continue
+                ep_key = f"{show.keyword}|{s_no}|{ep_no}"
+                prev_hash = seen_eps.get(ep_key, "")
+                prev = seen_hashes.get(prev_hash, {}) if prev_hash else {}
+                if prev and prev.get("status") not in ("failed", "no_pack", "empty_pack"):
+                    continue
+                missing.append((s_no, ep_no))
+            if missing:
+                due_shows.append(show)
+                due_labels.append(f"{show.keyword} ({','.join(f'S{s:02d}E{e:02d}' for s, e in missing)})")
+
+        if not due_shows:
+            return {"ok": True, "airing_due": [], "submitted": 0}
+
+        log.info("放送时间表抢更命中 %d 部番剧：%s", len(due_shows), ", ".join(due_labels))
+        res = self.run_shows_now(due_shows, caps, trigger="airing_turbo")
+        return {"ok": bool(res.get("ok")), "airing_due": due_labels, "run": res}
+
+    def _airing_watch_loop(self) -> None:
+        # 启动后稍等 90 秒再首次检查，避免与启动首轮整理抢锁
+        if self.cancel.wait(90):
+            return
+        while not self.cancel.is_set():
+            try:
+                self.check_airing_once()
+            except Exception as exc:
+                log.warning("放送时间表抢更异常：%s", exc)
+            if self.cancel.wait(self.cfg.airing_poll_seconds):
+                break
+
     def _sub_watch_loop(self) -> None:
         while not self.cancel.is_set():
             self.check_subscriptions_once()
@@ -479,16 +545,16 @@ class AnimeService:
             self.wake_watch.clear()
 
     def _organize_loop(self) -> None:
-        # 启动后如果已有待整理积压任务，5 秒后先跑一轮
-        if self.store.pending_task_count() > 0:
+        # 启动后如果已有到期的待整理积压任务，5 秒后先跑一轮
+        if self.store.due_pending_task_count() > 0:
             if not self.cancel.wait(5):
                 self.execute_organize()
         while not self.cancel.is_set():
             now = time.monotonic()
-            pending = self.store.pending_task_count()
-            if now < self._turbo_until and pending > 0:
+            due = self.store.due_pending_task_count()
+            if now < self._turbo_until and due > 0:
                 wait_s = self.cfg.fast_organize_seconds
-            elif pending > 0:
+            elif due > 0:
                 wait_s = min(300, self.cfg.idle_organize_seconds)
             else:
                 wait_s = self.cfg.idle_organize_seconds
@@ -496,13 +562,20 @@ class AnimeService:
             self.wake_organize.clear()
             if self.cancel.is_set():
                 break
-            if self.store.pending_task_count() > 0 or time.monotonic() < self._turbo_until:
+            if self.store.due_pending_task_count() > 0 or time.monotonic() < self._turbo_until:
                 self.execute_organize()
 
     def _daily_cron_loop(self) -> None:
-        """轻量内置定时检查（不引入重量级外部依赖，支持标准 minute hour * * *）。"""
+        """轻量内置定时检查（含每日自动 SQLite 热备份与 daily_cron）。"""
         last_fired_minute = ""
         while not self.cancel.is_set():
+            # 每日首次自动热备份（WAL 安全快照）
+            today = datetime.now().strftime("%Y-%m-%d")
+            if self.store.get_kv("last_backup_day") != today:
+                try:
+                    self.execute_backup()
+                except Exception as exc:
+                    log.warning("SQLite 自动热备份失败：%s", exc)
             if self.cancel.wait(20):
                 break
             if not self.cfg.daily_cron:
@@ -527,6 +600,8 @@ class AnimeService:
             "known_subscriptions": len(self._known_sub_keys) if self._known_sub_keys is not None else 0,
             "task_counts": self.store.task_counts(),
             "pending_tasks": self.store.pending_task_count(),
+            "due_tasks": self.store.due_pending_task_count(),
+            "last_backup_day": self.store.get_kv("last_backup_day") or "",
             "sources": self.sources.breaker.snapshot(),
             "strm_template": choose_strm_template(self.cfg.play_base, self.cfg.play_base_lan, self.cfg.strm_use_lan),
             "last_run": last_run,

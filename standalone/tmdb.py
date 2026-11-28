@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import logging
 import sys
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
 
 import httpx
@@ -113,6 +113,53 @@ class StandaloneTmdb:
                 if self.store:
                     self.store.set_kv("tmdb_aliases", cache)
         return titles.get(key) or []
+
+    def airing_episodes_today(self, tmdb_id: int, moment: datetime | None = None) -> list[tuple[int, int]]:
+        """返回该番在今天或昨天（上海时区）播出的 (season, episode) 列表，供放送时间表抢更使用。"""
+        if not self.api_key or not tmdb_id:
+            return []
+        today = shanghai_today(moment)
+        today_str = today.isoformat()
+        cache = (self.store.get_kv("tmdb_airing") if self.store else None) or {}
+        if not isinstance(cache, dict) or cache.get("day") != today_str:
+            cache = {"day": today_str, "shows": {}}
+        shows_map = cache.setdefault("shows", {})
+        key = str(int(tmdb_id))
+        if key not in shows_map:
+            payload = self._get(f"/3/tv/{int(tmdb_id)}")
+            if payload is None:
+                return []
+            if tmdb_id not in self._genre_cache:
+                self._genre_cache[tmdb_id] = genre_ids_in(payload)
+            eps: list[list] = []
+            for field_name in ("last_episode_to_air", "next_episode_to_air"):
+                ep_obj = payload.get(field_name)
+                if isinstance(ep_obj, dict):
+                    air_str = str(ep_obj.get("air_date") or "").strip()
+                    sn = int(ep_obj.get("season_number") or 0)
+                    en = int(ep_obj.get("episode_number") or 0)
+                    if air_str and sn > 0 and en > 0:
+                        entry = [sn, en, air_str]
+                        if entry not in eps:
+                            eps.append(entry)
+            shows_map[key] = eps
+            if self.store:
+                self.store.set_kv("tmdb_airing", cache)
+
+        due: list[tuple[int, int]] = []
+        yesterday = today - timedelta(days=1)
+        for item in shows_map.get(key) or []:
+            if not isinstance(item, (list, tuple)) or len(item) < 3:
+                continue
+            try:
+                air_d = date.fromisoformat(str(item[2]))
+            except ValueError:
+                continue
+            if yesterday <= air_d <= today:
+                pair = (int(item[0]), int(item[1]))
+                if pair not in due:
+                    due.append(pair)
+        return due
 
     def bounds_factory(self, moment: datetime | None = None):
         today: date = shanghai_today(moment)
