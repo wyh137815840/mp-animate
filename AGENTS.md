@@ -40,7 +40,7 @@
 
 ## 3. 本地测试验证命令
 
-任何代码变更提交前，必须运行全量单元测试并确保 **100% 通过**（当前基线 **368 项测试**）：
+任何代码变更提交前，必须运行全量单元测试并确保 **100% 通过**（当前基线 **376 项测试**，随新增测试增长，以实际全绿为准）：
 
 ```bash
 python -m unittest discover -s tests
@@ -55,6 +55,24 @@ python -m unittest discover -s tests
 - **Docker `agy` 受控开发规范**：
   - 被派活执行修复时，只能在临时分支 `work/<task>` 上修改代码、补充回归测试并 `git commit`；
   - **禁止** `agy` 自行合并 `main`、直接 `git push origin main` 或自行执行 `docker build/run`；合并与上线部署统一由主控审计方（Qwen）在单测通过且 Diff 审核通过后执行。
+
+### 4.1 编排闭环（已落地，2026-11-29 首次完整跑通）
+
+主控脚本在 NAS `/mnt/user/appdata/agy/{orchestrate,deploy,audit}.sh`（DSH 本地副本 `/workspace/anime115-ops/`）。
+
+- **agy-worker 容器**：`agy-worker:latest`（`FROM python:3.12-slim` + git + fastapi/httpx≥0.27/uvicorn/p115client/tzdata），`--restart unless-stopped --network=host -v /mnt/user/appdata/agy:/root`。复用 OAuth token（无需重新授权）；启动包装 `/root/bin/agy-run`（`HOME=/root` + `SSH_CONNECTION` 触发无浏览器 OAuth + source `/root/agy.env` 代理）。`settings.json` 设 `toolPermission=always-proceed`。
+- **安全 hooks（物理护栏）**：守卫 `/root/bin/pretool-guard.py`，master 副本 `/root/hooks-master.json`。
+  - ⚠️ hooks **只对 agy 当前 cwd 自身的 `.agents/hooks.json` 生效**（全局 `~/.agents` 与父目录都不生效）。编排时须把 master 拷进克隆仓库的 `.agents/hooks.json` 并写入 `.git/info/exclude`（不入库）。
+  - ⚠️ 守卫**只扫实际命令行 `toolCall.args.CommandLine`**，绝不扫 prompt 文本（prompt 里提到 merge/push main 会导致误拦所有命令）。
+  - ⚠️ 合法 decision 值为 `allow`/`deny`/`ask`（`block`/`approve` 非法，会报 unsupported hook decision）。
+  - 拦截：`git merge`、`git push … main|master`、任何 `docker`、`git reset --hard`、`git push -f`、`git checkout main`。
+- **闭环步骤**（`orchestrate.sh <task> ...`）：
+  1. `start <task> <spec_file>`：fetch→`checkout -B work/<task> origin/main`→拷 hooks→`agy -p "<spec>" --output-format json`（记 `conversation_id` 到 `worker:/root/tasks/<task>.conv`）→agy 提交并 push work 分支。
+  2. **硬门禁1** `test <task>`：主控独立跑 `python3 -m unittest discover -s tests`，须全绿（不轻信 agy 回报）。
+  3. **硬门禁2** `diff <task>`：主控独立审 `git diff origin/main...work/<task>`，逐条核对审查清单与红线。
+  4. 不通过 → `rework <task> <feedback_file>`：`agy --conversation <id> -p "<意见>"` 原会话返工，**最多 3 轮**，超 3 轮停机保留分支向用户汇报。
+  5. 通过 → `merge <task>`：主控 `git checkout main && reset --hard origin/main && merge --ff-only work/<task> && push origin main`，随后 `deploy.sh` 部署。
+- **审计**：`audit.sh` 只读采集（代码版本/容器/health/status/日志/SQLite 队列）；每日 09:00 定时只读审计 + 红线核对，发现问题只汇报、等用户拍板才启动闭环。
 
 ---
 
@@ -80,3 +98,27 @@ python -m unittest discover -s tests
     anime115:latest
   curl -fsS http://127.0.0.1:8095/health
   ```
+
+### 5.1 自动化部署（主控专用 `deploy.sh`）
+
+`deploy.sh` 封装上述流程并加验收/回滚：`git fetch + reset --hard origin/main` 同步 → `docker tag latest rollback` 备份 → 代理构建 → `docker rm -f` + 规定参数 `run` → 轮询 `/health` 须 `ok:true` → **失败自动回滚 `anime115:rollback`**。严禁触碰 `/data/config.json` 与 `anime115.db`（backup 用 SQLite online backup 只读源库，写 `/data/backup/`）。
+
+- ⚠️ **部署凭据坑（2026-11-29 首次部署踩到）**：NAS 宿主 `/mnt/user/appdata/anime115/src` 仓库默认**无 git 凭据**，`deploy.sh` 的 `git fetch` 会报 `could not read Username for 'https://github.com'`。须给该 repo 配本地凭据与代理：
+  ```bash
+  git -C /mnt/user/appdata/anime115/src config credential.helper "store --file=/mnt/user/appdata/agy/.git-credentials"
+  git -C /mnt/user/appdata/anime115/src config http.proxy  http://192.168.3.9:7890
+  git -C /mnt/user/appdata/anime115/src config https.proxy http://192.168.3.9:7890
+  ```
+- 部署后验收：容器 `(healthy)`、`/health` ok、`git -C src rev-parse HEAD` 与 `origin/main` 一致、`anime115:rollback` 镜像存在（可一键回滚）。
+
+---
+
+## 6. 已知坑与审查教训
+
+1. **部署凭据**：见 §5.1，NAS src 仓库需单独配 credential.helper + 代理。
+2. **hooks 作用域**：只对 cwd 的 `.agents/hooks.json` 生效；守卫只扫 `CommandLine` 不扫 prompt；decision 用 `allow`/`deny`（见 §4.1）。
+3. **退避 vs turbo（b1242a1 审查 H1）**：指数退避若在 turbo 高频窗口期生效，会把新订阅首次未落地的任务推迟 10 分钟，削弱秒级入库。修法：turbo 期间（`time.monotonic() < turbo_until`）本轮强制 `organize_backoff=False`，空闲轮才退避。**新增「整理重试/退避」类逻辑时务必回归新订阅极速入库。**
+4. **异常分支退避（M1）**：`run_organize` 的 `except Exception` 分支也要计退避，否则持续异常任务每轮高频重试。
+5. **抢更跨季（M2）**：airing 抢更用 TMDB 原始季集，跨季合并/绝对集号须经 `_resolve_episode`+`season_caps` 换算后再比對 `seen_episodes` 键，否则漏抢或重复搜。
+6. **缓存失效对称（L1）**：`_CachedOrganizeSession.ensure_dir` 须同时失效自身与父级目录缓存（与 `move` 一致）。
+7. **测试环境**：DSH 工作区 python3.11 无 p115client 且 httpx 旧（`proxy=` 参数需 httpx≥0.27）；跑测试用 `/workspace/anime115-standalone/.audit-venv`（httpx 0.29）或 worker 容器（python3.12）。
