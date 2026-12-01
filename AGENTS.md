@@ -13,6 +13,10 @@
   - `runner.py`：主调度引擎（新订阅极速单剧搜片、锁忙防漏单延迟重试、60s 高频整理窗口、每日定时巡检）
   - `play.py`：与 `av115scraper` 完全一致的 `.strm` URL 构建、内网分流与空 `User-Agent` 原样签名 115 直链解析（600s `(pickcode, ua)` 缓存）
   - `subtitles.py`：纯生肉/BDRip 外挂中文字幕自动补全（简体优先、无简体回退繁体，多季防串季与集号强校验，命名 `{stem}.chi.default.<ext>` 供 Emby 默认开启）
+  - `healer.py`：死种自愈与自动换源引擎（识别 115 长期 0% 停滞或报错死种 -> 清理 115 云下载槽位 -> 拉黑死种 `infohash` -> 自动换源重抓）
+  - `intro_skip.py`：自动片头片尾跳过（ARM / AniList / Bangumi + AniSkip 零下载提取 OP/ED 时间轴，经 Emby Chapter API 写入 `IntroStart` / `IntroEnd` / `CreditsStart`）
+  - `steward.py`：观影感知管家（Emby `/Sessions` 零配置轮询 + `/webhook/emby` 下一集 115 直链/字幕/片头预热）+ 自然语言控番助手（对接 Magpie `cursor/auto` 免费极速模型，禁用 `qwen*`）
+  - `ui.py`：零构建单文件暗色可视化追番驾驶舱（`GET /`，含放送周历、缺集漏斗、死种救援台与 Cursor AI 管家侧栏）
   - `store.py`：独立 WAL SQLite（`/data/anime115.db`）及 MoviePilot `user.db` 历史无损迁移
   - `emby.py` / `tmdb.py` / `app.py` / `__main__.py`：Emby 指定库刷新预热、独立代理 TMDB 缓存、HTTP API（`:8095`）与 CLI
 - `plugins.v2/anime115/`：复用的核心选片、文件名/集数解析、115 网盘操作与整包拆集引擎

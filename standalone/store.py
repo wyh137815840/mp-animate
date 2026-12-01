@@ -92,7 +92,7 @@ class StateStore:
         with self._lock, self._session() as conn:
             if active_only:
                 rows = conn.execute(
-                    "SELECT payload FROM tasks WHERE status NOT IN ('moved', 'no_video', 'no_pack', 'empty_pack') "
+                    "SELECT payload FROM tasks WHERE status NOT IN ('moved', 'no_video', 'no_pack', 'empty_pack', 'dead_seed', 'archived') "
                     "OR payload LIKE '%\"strm_status\": \"failed\"%'"
                 ).fetchall()
             else:
@@ -130,7 +130,7 @@ class StateStore:
     def pending_task_count(self) -> int:
         with self._lock, self._session() as conn:
             row = conn.execute(
-                "SELECT COUNT(*) FROM tasks WHERE status NOT IN ('moved', 'no_video', 'no_pack', 'empty_pack') "
+                "SELECT COUNT(*) FROM tasks WHERE status NOT IN ('moved', 'no_video', 'no_pack', 'empty_pack', 'dead_seed', 'archived') "
                 "OR payload LIKE '%\"strm_status\": \"failed\"%'"
             ).fetchone()
             return int(row[0] if row else 0)

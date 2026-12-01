@@ -7,6 +7,7 @@ import logging
 import sys
 import threading
 import time
+from dataclasses import replace as dc_replace
 from datetime import datetime
 from pathlib import Path
 
@@ -38,11 +39,14 @@ from anime115.anime_progress import advance, format_progress, format_state  # no
 
 from .config import ServiceConfig
 from .emby import EmbyClient
+from .healer import heal_dead_seeds
+from .intro_skip import IntroSkipper
 from .mp_watcher import MoviePilotClient, SubscriptionWatcher
 from .play import Direct115Resolver, build_play_url, choose_strm_template
 from .sources import MultiSourceAggregator
+from .steward import CursorStewardAssistant, WatchSteward
 from .store import StateStore
-from .subtitles import SubtitleBackfiller, needs_external_subtitle
+from .subtitles import SUBTITLE_EXTS, SubtitleBackfiller, _strip_year, needs_external_subtitle
 from .tmdb import StandaloneTmdb
 
 log = logging.getLogger("anime115.runner")
@@ -86,6 +90,12 @@ class AnimeService:
         self.emby = EmbyClient(config.emby_host, config.emby_api_key)
         self.resolver = Direct115Resolver(config.cookie_115)
         self.subtitles = SubtitleBackfiller(proxy=config.proxy_host)
+        self.intro_skip = IntroSkipper(self.emby, store=self.store, proxy=config.proxy_host)
+        self.watch_steward = WatchSteward(self)
+        self.assistant = CursorStewardAssistant(self)
+        self._quota_cache: tuple[float, dict] = (0.0, {})
+        self._funnel_cache: tuple[float, list[dict]] = (0.0, [])
+        self._airing_warming = False
         self._patch_subtitle_direct_url()
 
     def _patch_subtitle_direct_url(self) -> None:
@@ -121,17 +131,21 @@ class AnimeService:
             ("anime115-organize-loop", self._organize_loop),
             ("anime115-daily-loop", self._daily_cron_loop),
             ("anime115-airing-watch", self._airing_watch_loop),
+            ("anime115-watch-steward", self._watch_steward_loop),
+            ("anime115-dead-healer", self._dead_healer_loop),
         ):
             t = threading.Thread(target=target, name=name, daemon=True)
             t.start()
             self._threads.append(t)
         log.info(
-            "Anime115 独立服务已启动：订阅轮询=%ds，高频整理=%ds，空闲整理=%ds，抢更=%ds，退避=%s，多源=%s",
+            "Anime115 独立服务已启动：订阅轮询=%ds，高频整理=%ds，空闲整理=%ds，抢更=%ds，死种自愈=%sh，观影感知=%s，模型=%s，多源=%s",
             self.cfg.sub_poll_seconds,
             self.cfg.fast_organize_seconds,
             self.cfg.idle_organize_seconds,
             self.cfg.airing_poll_seconds,
-            self.cfg.organize_backoff,
+            self.cfg.dead_seed_hours if self.cfg.auto_heal_enabled else "off",
+            self.cfg.watch_steward_enabled,
+            self.cfg.llm_model,
             ",".join(self.cfg.sources),
         )
 
@@ -143,6 +157,7 @@ class AnimeService:
         self.tmdb.close()
         self.sources.close()
         self.subtitles.close()
+        self.intro_skip.close()
 
     def trigger_webhook(self) -> None:
         """收到 MP Webhook 时 0ms 唤醒订阅增量检查。"""
@@ -300,20 +315,43 @@ class AnimeService:
 
         return self._run_guarded("daily", _exec, wait_lock=(trigger == "new_subscribe"))
 
+    def _merged_cap_overrides(self) -> str:
+        base = (self.cfg.season_cap_overrides or "").strip()
+        dyn = self.store.get_kv("dynamic_season_caps")
+        if not isinstance(dyn, dict) or not dyn:
+            return base
+        extra = [f"{k}={v}" for k, v in dyn.items() if k and v]
+        return "\n".join([x for x in [base, *extra] if x])
+
+    def set_dynamic_season_cap(self, show_name: str, season: int, cap: int) -> dict:
+        name = (show_name or "").strip()
+        if not name or int(season or 0) <= 0 or int(cap or 0) <= 0:
+            return {"ok": False, "error": "参数无效：需提供番名、正整数季号与集数上限"}
+        dyn = self.store.get_kv("dynamic_season_caps")
+        if not isinstance(dyn, dict):
+            dyn = {}
+        key = f"{name}|{int(season)}"
+        dyn[key] = int(cap)
+        self.store.set_kv("dynamic_season_caps", dyn)
+        self._funnel_cache = (0.0, [])
+        return {"ok": True, "override": f"{key}={int(cap)}", "total_overrides": len(dyn)}
+
     def execute_daily(self, trigger: str = "manual") -> dict:
-        shows, skipped, caps, raw_rows = self.watcher.load_all(self.cfg.watchlist, self.cfg.season_cap_overrides)
+        shows, skipped, caps, raw_rows = self.watcher.load_all(self.cfg.watchlist, self._merged_cap_overrides())
         if raw_rows:
             from .mp_watcher import sub_key
 
             self._known_sub_keys = {sub_key(r) for r in raw_rows}
             self.store.set_kv("known_sub_keys", sorted(self._known_sub_keys))
-        return self.run_shows_now(shows, caps, trigger=trigger, skipped_notes=skipped)
+        res = self.run_shows_now(shows, caps, trigger=trigger, skipped_notes=skipped)
+        self._funnel_cache = (0.0, [])
+        return res
 
     def execute_organize(self) -> dict:
         def _exec() -> dict:
             tasks = self.store.load_tasks(active_only=False)
             seen = self.store.load_seen()
-            _, _, caps, _ = self.watcher.load_all(self.cfg.watchlist, self.cfg.season_cap_overrides)
+            _, _, caps, _ = self.watcher.load_all(self.cfg.watchlist, self._merged_cap_overrides())
             in_turbo = time.monotonic() < self._turbo_until
             if not in_turbo and self._turbo_hashes:
                 self._turbo_hashes.clear()
@@ -360,7 +398,7 @@ class AnimeService:
     def _alias_lookup(self, show_name: str) -> list[str]:
         """从 MP 订阅与 TMDB 缓存中提取番剧别名，提升外挂字幕匹配率。"""
         try:
-            shows, _, _, _ = self.watcher.load_all(self.cfg.watchlist, self.cfg.season_cap_overrides)
+            shows, _, _, _ = self.watcher.load_all(self.cfg.watchlist, self._merged_cap_overrides())
             for s in shows:
                 if s.keyword == show_name or show_name in s.aliases:
                     if s.aliases:
@@ -370,6 +408,24 @@ class AnimeService:
         except Exception:
             pass
         return []
+
+    def show_meta_lookup(self, show_name: str, season: int = 1) -> tuple[int, list[str]]:
+        """返回 (tmdb_id, aliases) 供片头片尾跳过引擎精确映射季与 MAL ID。"""
+        try:
+            shows, _, _, _ = self.watcher.load_all(self.cfg.watchlist, self._merged_cap_overrides())
+            fallback_tmdb = 0
+            fallback_aliases: list[str] = []
+            for s in shows:
+                if s.keyword == show_name or show_name in s.aliases:
+                    aliases = list(s.aliases) if s.aliases else (self.tmdb.aliases_of(s) if s.tmdb_id else [])
+                    if int(s.season or 1) == int(season or 1):
+                        return int(s.tmdb_id or 0), aliases
+                    if not fallback_tmdb and s.tmdb_id:
+                        fallback_tmdb = int(s.tmdb_id)
+                        fallback_aliases = aliases
+            return fallback_tmdb, fallback_aliases
+        except Exception:
+            return 0, []
 
     def _backfill_new_strms(self, moves: list[dict]) -> int:
         """为本轮整理新落盘且缺少内嵌/115字幕的纯生肉 .strm 自动补全外挂中文字幕。"""
@@ -434,7 +490,7 @@ class AnimeService:
 
     def execute_split(self, root: str = "") -> dict:
         def _exec() -> dict:
-            _, _, caps, _ = self.watcher.load_all(self.cfg.watchlist, self.cfg.season_cap_overrides)
+            _, _, caps, _ = self.watcher.load_all(self.cfg.watchlist, self._merged_cap_overrides())
             session = self._session()
             try:
                 result = run_split(session, self._build_job_config(season_caps=caps), root, report=self._report)
@@ -446,13 +502,189 @@ class AnimeService:
 
         return self._run_guarded("split", _exec)
 
+    def execute_intro_skip(self, root: str = "", force: bool = False, limit: int = 150) -> dict:
+        """为媒体库内缺少片头片尾标记的番剧写入 Emby Skip Intro 章节。"""
+        def _exec() -> dict:
+            return self.intro_skip.sync_episodes(
+                self.cfg.emby_library,
+                root_filter=root,
+                show_meta_of=self.show_meta_lookup,
+                dry_run=self.cfg.dry_run,
+                force=force,
+                limit=limit,
+            )
+
+        return self._run_guarded("intro_skip", _exec)
+
+    def execute_heal(
+        self,
+        *,
+        dead_seed_hours: float | None = None,
+        target_hashes: set[str] | None = None,
+        regrab: bool = True,
+        trigger: str = "manual",
+    ) -> dict:
+        """死种自愈主流程：扫描 0% 超时/报错死种 -> 从 115 删除 -> 拉黑旧 Hash -> 释放锁后立即换源重抓。"""
+        hours = float(dead_seed_hours if dead_seed_hours is not None else self.cfg.dead_seed_hours)
+
+        def _exec() -> dict:
+            tasks = self.store.load_tasks(active_only=False)
+            seen = self.store.load_seen()
+            session = self._session()
+            try:
+                res = heal_dead_seeds(
+                    tasks,
+                    seen,
+                    session,
+                    dead_seed_hours=hours,
+                    target_hashes=target_hashes,
+                    dry_run=self.cfg.dry_run,
+                )
+            finally:
+                session.close()
+            res["trigger"] = trigger
+            changed = res.pop("changed", False)
+            if changed and not self.cfg.dry_run:
+                self.store.save_tasks(tasks)
+                self.store.save_seen(seen)
+            return res
+
+        heal_res = self._run_guarded("heal", _exec)
+        affected = heal_res.get("affected_shows") or []
+        if regrab and not self.cfg.dry_run and heal_res.get("ok") and affected:
+            try:
+                all_shows, _, caps, _ = self.watcher.load_all(self.cfg.watchlist, self._merged_cap_overrides())
+            except Exception:
+                all_shows, caps = [], {}
+            to_grab: list[Show] = []
+            for item in affected:
+                sname = str(item.get("show") or "").strip()
+                snum = int(item.get("season") or 1)
+                if not sname:
+                    continue
+                matched = next(
+                    (s for s in all_shows if (s.keyword == sname or sname in s.aliases) and int(s.season or 1) == snum),
+                    None,
+                )
+                if matched is None:
+                    base_show = next((s for s in all_shows if s.keyword == sname or sname in s.aliases), None)
+                    if base_show is not None:
+                        matched = dc_replace(
+                            base_show,
+                            aliases=[a for a in base_show.aliases if not a.startswith("season=")],
+                            season=snum,
+                        )
+                to_grab.append(matched or Show(keyword=sname, season=snum))
+            if to_grab:
+                regrab_res = self.run_shows_now(to_grab, caps, trigger="dead_seed_heal")
+                heal_res["regrab"] = {
+                    "ok": regrab_res.get("ok"),
+                    "submitted": len(regrab_res.get("submitted") or []),
+                    "picks": regrab_res.get("submitted") or [],
+                }
+        self._funnel_cache = (0.0, [])
+        return heal_res
+
+    def grab_single_show(
+        self,
+        show_name: str,
+        *,
+        season: int = 1,
+        episode: int = 0,
+        switch_source: bool = False,
+        trigger: str = "manual",
+    ) -> dict:
+        """手动或由管家触发单番搜片；若 switch_source=True 则先拉黑该剧/该集未完成旧种再换源重搜。"""
+        name = (show_name or "").strip()
+        if not name:
+            return {"ok": False, "error": "番剧名称不能为空"}
+        s_no = max(1, int(season or 1))
+        ep_no = max(0, int(episode or 0))
+
+        if switch_source and not self.cfg.dry_run:
+            tasks = self.store.load_tasks(active_only=True)
+            seen = self.store.load_seen()
+            candidate_hashes: set[str] = set()
+            for t in tasks:
+                if str(t.get("show") or "") == name and int(t.get("season") or 1) == s_no:
+                    if ep_no <= 0 or int(t.get("episode") or 0) in {0, ep_no}:
+                        ih = str(t.get("infohash") or "").strip().lower()
+                        if ih:
+                            candidate_hashes.add(ih)
+            if ep_no > 0:
+                ep_key = f"{name}|{s_no}|{ep_no}"
+                prev_ih = str((seen.get("episodes") or {}).get(ep_key) or "").strip().lower()
+                if prev_ih:
+                    prev_row = (seen.get("hashes") or {}).get(prev_ih)
+                    if isinstance(prev_row, dict) and prev_row.get("status") != "moved":
+                        prev_row["status"] = "dead_seed"
+                        self.store.save_seen(seen)
+            if candidate_hashes:
+                self.execute_heal(target_hashes=candidate_hashes, regrab=False, trigger="switch_source")
+
+        try:
+            all_shows, _, caps, _ = self.watcher.load_all(self.cfg.watchlist, self._merged_cap_overrides())
+        except Exception:
+            all_shows, caps = [], {}
+
+        target = next(
+            (s for s in all_shows if (s.keyword == name or name.lower() == s.keyword.lower() or name in s.aliases) and int(s.season or 1) == s_no),
+            None,
+        )
+        if target is None:
+            base = next((s for s in all_shows if name.lower() in s.keyword.lower() or name in s.aliases), None)
+            if base is not None:
+                target = dc_replace(base, season=s_no)
+        if target is None:
+            target = Show(keyword=name, season=s_no)
+
+        res = self.run_shows_now([target], caps, trigger=trigger)
+        self._funnel_cache = (0.0, [])
+        return res
+
+    def task_action(self, infohash_prefix: str, action: str) -> dict:
+        """队列单任务救援操作：switch_source / retry_now / archive。"""
+        prefix = (infohash_prefix or "").strip().lower()
+        act = (action or "").strip().lower()
+        if len(prefix) < 6:
+            return {"ok": False, "error": "infohash 过短"}
+        tasks = self.store.load_tasks(active_only=False)
+        matched = [t for t in tasks if str(t.get("infohash") or "").lower().startswith(prefix)]
+        if not matched:
+            return {"ok": False, "error": f"找不到任务：{prefix}"}
+        task = matched[0]
+        full_ih = str(task.get("infohash") or "").lower()
+
+        if act == "switch_source":
+            return self.execute_heal(target_hashes={full_ih}, regrab=True, trigger="ui_switch")
+        if act == "retry_now":
+            task.pop("next_organize_at", None)
+            task.pop("organize_backoff_count", None)
+            task.pop("pack_miss_count", None)
+            if task.get("status") in {"dead_seed", "archived", "no_pack"}:
+                task["status"] = "submitted"
+            self.store.save_tasks([task])
+            self._turbo_hashes.add(full_ih)
+            self._turbo_until = max(self._turbo_until, time.monotonic() + 180)
+            self.wake_organize.set()
+            return {"ok": True, "action": "retry_now", "infohash": full_ih}
+        if act == "archive":
+            task["status"] = "archived"
+            task["organize_reason"] = "手动归档忽略"
+            task.pop("next_organize_at", None)
+            if task.get("strm_status") == "failed":
+                task.pop("strm_status", None)
+            self.store.save_tasks([task])
+            return {"ok": True, "action": "archive", "infohash": full_ih}
+        return {"ok": False, "error": f"未知操作：{act}"}
+
     def check_subscriptions_once(self) -> dict:
         """检查一次 MP 订阅增量；若有新动漫订阅，立即只搜新番并触发加速整理。"""
         try:
             new_shows, current_keys, caps = self.watcher.detect_new_anime(
                 self._known_sub_keys,
                 watchlist=self.cfg.watchlist,
-                cap_overrides=self.cfg.season_cap_overrides,
+                cap_overrides=self._merged_cap_overrides(),
             )
         except Exception as exc:
             log.warning("轮询 MoviePilot 订阅失败：%s", exc)
@@ -507,6 +739,26 @@ class AnimeService:
                     paths.append(str(ep["strm"]))
         if paths:
             self.emby.start_prewarm(self.cfg.emby_library, paths, cancel=self.cancel)
+            if self.cfg.intro_skip_enabled and self.emby.configured:
+                target_set = set(paths)
+
+                def _delayed_intro():
+                    if self.cancel.wait(28):
+                        return
+                    try:
+                        intro_res = self.intro_skip.sync_episodes(
+                            self.cfg.emby_library,
+                            target_paths=target_set,
+                            show_meta_of=self.show_meta_lookup,
+                            limit=len(target_set) + 4,
+                        )
+                        if int(intro_res.get("written") or 0) > 0:
+                            log.info("已为 %d 集新入库番剧自动写入 Emby 片头/片尾跳过标记", intro_res["written"])
+                    except Exception as exc:
+                        log.debug("自动写入新集片头跳过失败：%s", exc)
+
+                threading.Thread(target=_delayed_intro, name="anime115-intro-new", daemon=True).start()
+        self._funnel_cache = (0.0, [])
 
     def execute_backup(self) -> dict:
         """执行一次 WAL 安全的 SQLite 在线热备份并滚动清理旧快照。"""
@@ -519,7 +771,7 @@ class AnimeService:
     def check_airing_once(self) -> dict:
         """按 TMDB 放送时间表抢更：仅对今日/昨日刚开播且尚未入库的订阅番剧做精准多源检索。"""
         try:
-            shows, _, caps, _ = self.watcher.load_all(self.cfg.watchlist, self.cfg.season_cap_overrides)
+            shows, _, caps, _ = self.watcher.load_all(self.cfg.watchlist, self._merged_cap_overrides())
         except Exception as exc:
             log.warning("抢更检查读取订阅失败：%s", exc)
             return {"ok": False, "error": str(exc)}
@@ -551,7 +803,7 @@ class AnimeService:
                 for ep_key in candidate_keys:
                     prev_hash = seen_eps.get(ep_key, "")
                     prev = seen_hashes.get(prev_hash, {}) if prev_hash else {}
-                    if prev and prev.get("status") not in ("failed", "no_pack", "empty_pack"):
+                    if prev and prev.get("status") not in ("failed", "no_pack", "empty_pack", "dead_seed"):
                         already_seen = True
                         break
                 if already_seen:
@@ -630,6 +882,251 @@ class AnimeService:
             if _cron_matches(self.cfg.daily_cron, now):
                 last_fired_minute = stamp
                 self.execute_daily(trigger="cron")
+
+    def _watch_steward_loop(self) -> None:
+        if self.cancel.wait(20):
+            return
+        while not self.cancel.is_set():
+            if self.cfg.watch_steward_enabled and self.emby.configured:
+                try:
+                    self.watch_steward.poll_once()
+                except Exception as exc:
+                    log.debug("观影感知轮询忽略：%s", exc)
+            if self.cancel.wait(self.cfg.watch_poll_seconds):
+                break
+
+    def _dead_healer_loop(self) -> None:
+        if self.cancel.wait(180):
+            return
+        while not self.cancel.is_set():
+            if (
+                self.cfg.auto_heal_enabled
+                and time.monotonic() >= self._turbo_until
+                and self.store.pending_task_count() > 0
+            ):
+                try:
+                    self.execute_heal(trigger="auto_healer")
+                except Exception as exc:
+                    log.warning("自动死种自愈巡检异常：%s", exc)
+            if self.cancel.wait(self.cfg.heal_poll_seconds):
+                break
+
+    def offline_quota_cached(self, ttl_seconds: float = 300.0) -> dict:
+        """带 5 分钟内存缓存的 115 离线配额与队列总数快照，避免驾驶舱刷新频繁请求 115。"""
+        cookie_ok = bool(self.cfg.cookie_115 and "UID=" in self.cfg.cookie_115)
+        if not cookie_ok:
+            return {"cookie_ok": False, "quota": None, "total": None, "count": None}
+        now = time.monotonic()
+        cached_at, cached_val = self._quota_cache
+        if cached_val and (now - cached_at) < ttl_seconds:
+            return cached_val
+        session = self._session()
+        try:
+            res = session.list_offline(1)
+            data = (res or {}).get("data") or {}
+            snap = {
+                "cookie_ok": True,
+                "quota": data.get("quota"),
+                "total": data.get("total"),
+                "count": data.get("count"),
+            }
+            self._quota_cache = (now, snap)
+            return snap
+        except Exception:
+            fallback = cached_val or {"cookie_ok": True, "quota": None, "total": None, "count": None}
+            self._quota_cache = (now - ttl_seconds + 30.0, fallback)
+            return fallback
+        finally:
+            session.close()
+
+    def _scan_local_strm_inventory(self) -> dict[tuple[str, int], dict]:
+        """毫秒级扫描本地 strm_root 各番各季已落盘集号集合与外挂字幕数。"""
+        import re
+
+        inv: dict[tuple[str, int], dict] = {}
+        root = Path(self.cfg.strm_root)
+        if not root.is_dir():
+            return inv
+        ep_re = re.compile(r"\bS(\d{1,2})E(\d{1,4})\b", re.IGNORECASE)
+        try:
+            for show_dir in root.iterdir():
+                if not show_dir.is_dir():
+                    continue
+                show_stem = _strip_year(show_dir.name)
+                for sub in show_dir.iterdir():
+                    if not sub.is_dir():
+                        continue
+                    m_s = re.match(r"^Season\s*(\d+)$", sub.name, re.IGNORECASE)
+                    if not m_s:
+                        continue
+                    s_no = int(m_s.group(1))
+                    eps: set[int] = set()
+                    subs = 0
+                    for f in sub.iterdir():
+                        if not f.is_file():
+                            continue
+                        suf = f.suffix.lower()
+                        if suf == ".strm":
+                            m_ep = ep_re.search(f.stem)
+                            if m_ep:
+                                eps.add(int(m_ep.group(2)))
+                        elif suf in SUBTITLE_EXTS:
+                            subs += 1
+                    bucket = inv.setdefault((show_stem.lower(), s_no), {"episodes": set(), "subs": 0})
+                    bucket["episodes"].update(eps)
+                    bucket["subs"] += subs
+        except OSError:
+            pass
+        return inv
+
+    def build_subscription_funnel(self, ttl_seconds: float = 20.0) -> list[dict]:
+        """构建订阅番剧放送周历与本地缺集漏斗（内存缓存 20s，零阻塞读取）。"""
+        now = time.monotonic()
+        if self._funnel_cache[1] and (now - self._funnel_cache[0]) < ttl_seconds:
+            return self._funnel_cache[1]
+
+        try:
+            shows, _, caps, raw_rows = self.watcher.load_all(self.cfg.watchlist, self._merged_cap_overrides())
+        except Exception:
+            shows, caps, raw_rows = [], {}, []
+
+        inv = self._scan_local_strm_inventory()
+        airing_kv = self.store.get_kv("tmdb_airing")
+        airing_shows = (airing_kv.get("shows") if isinstance(airing_kv, dict) else {}) or {}
+
+        # 若当日 TMDB 放送缓存尚未建立，后台异步预热一次，不阻塞当前请求
+        missing_tmdb = [int(s.tmdb_id) for s in shows if s.tmdb_id and str(int(s.tmdb_id)) not in airing_shows]
+        if missing_tmdb and self.tmdb.api_key and not self._airing_warming:
+            self._airing_warming = True
+
+            def _warm():
+                try:
+                    for tid in missing_tmdb[:40]:
+                        if self.cancel.is_set():
+                            break
+                        self.tmdb.airing_meta(tid)
+                    self._funnel_cache = (0.0, [])
+                finally:
+                    self._airing_warming = False
+
+            threading.Thread(target=_warm, name="anime115-warm-airing", daemon=True).start()
+
+        raw_totals: dict[tuple[str, int], int] = {}
+        for r in raw_rows:
+            nm = str(r.get("name") or "").strip()
+            sn = int(r.get("season") or 1)
+            tot = int(r.get("total_episode") or 0)
+            if nm and tot > 0:
+                raw_totals[(nm.lower(), sn)] = tot
+
+        out: list[dict] = []
+        for s in shows:
+            s_no = int(s.season or 1)
+            candidates = [s.keyword.lower(), *(a.lower() for a in (s.aliases or []))]
+            owned_eps: set[int] = set()
+            sub_cnt = 0
+            for c in candidates:
+                hit = inv.get((c, s_no))
+                if hit:
+                    owned_eps.update(hit["episodes"])
+                    sub_cnt = max(sub_cnt, int(hit["subs"]))
+
+            weekday = None
+            air_date_str = ""
+            aired_ep_hint = 0
+            if s.tmdb_id and str(int(s.tmdb_id)) in airing_shows:
+                entries = airing_shows.get(str(int(s.tmdb_id))) or []
+                valid_dates = []
+                for e_row in entries:
+                    if isinstance(e_row, (list, tuple)) and len(e_row) >= 3:
+                        try:
+                            d_obj = datetime.strptime(str(e_row[2]), "%Y-%m-%d").date()
+                            valid_dates.append((d_obj, int(e_row[0]), int(e_row[1])))
+                        except ValueError:
+                            continue
+                if valid_dates:
+                    valid_dates.sort(key=lambda x: x[0])
+                    latest = valid_dates[-1]
+                    air_date_str = latest[0].isoformat()
+                    weekday = latest[0].weekday()
+                    # 用已播出（<=今天）的最新一集估算应有进度
+                    today_d = datetime.now().date()
+                    aired_now = [x for x in valid_dates if x[0] <= today_d]
+                    if aired_now:
+                        _, raw_s, raw_e = aired_now[-1]
+                        rs, re_no = _resolve_episode(s.keyword, raw_s, s_no, raw_e, caps)
+                        if rs == s_no:
+                            aired_ep_hint = re_no
+
+            cap_val = caps.get((s.keyword, s_no)) or raw_totals.get((s.keyword.lower(), s_no)) or 0
+            upper = aired_ep_hint or cap_val or (max(owned_eps) if owned_eps else 0)
+            missing = [ep for ep in range(1, int(upper) + 1) if ep not in owned_eps] if upper > 0 else []
+
+            out.append(
+                {
+                    "show": s.keyword,
+                    "season": s_no,
+                    "tmdb_id": int(s.tmdb_id or 0),
+                    "owned_count": len(owned_eps),
+                    "target_total": int(cap_val or upper or 0),
+                    "missing_episodes": missing,
+                    "sub_count": sub_cnt,
+                    "weekday": weekday,
+                    "air_date": air_date_str,
+                }
+            )
+
+        out.sort(key=lambda r: (0 if r["missing_episodes"] else 1, r["weekday"] if r["weekday"] is not None else 9, r["show"]))
+        self._funnel_cache = (now, out)
+        return out
+
+    def list_queue_tasks(self, scope: str = "active", limit: int = 50) -> list[dict]:
+        now_ts = time.time()
+        if scope == "active":
+            rows = self.store.load_tasks(active_only=True)
+        else:
+            rows = self.store.load_tasks(active_only=False)
+            if scope == "dead_seed":
+                rows = [r for r in rows if r.get("status") == "dead_seed"]
+        out: list[dict] = []
+        for t in rows:
+            next_at = float(t.get("next_organize_at") or 0)
+            rem = max(0, int(next_at - now_ts)) if next_at > now_ts else 0
+            out.append(
+                {
+                    "infohash": str(t.get("infohash") or ""),
+                    "show": str(t.get("show") or ""),
+                    "season": int(t.get("season") or 1),
+                    "episode": int(t.get("episode") or 0),
+                    "title": str(t.get("title") or ""),
+                    "status": str(t.get("status") or "submitted"),
+                    "reason": str(t.get("organize_reason") or t.get("reason") or t.get("status") or ""),
+                    "backoff_remaining_s": rem,
+                    "healed_at": str(t.get("healed_at") or ""),
+                    "at": str(t.get("at") or ""),
+                }
+            )
+        out.sort(key=lambda x: (x["backoff_remaining_s"], x["at"]), reverse=(scope == "dead_seed"))
+        return out[: max(1, int(limit))]
+
+    def cockpit_snapshot(self, include_shows: bool = True) -> dict:
+        base = self.status_snapshot()
+        intro_done = self.store.get_kv("intro_skip_done")
+        base.update(
+            {
+                "offline_quota": self.offline_quota_cached(),
+                "active_sessions": self.emby.active_anime_sessions(self.cfg.strm_root) if self.emby.configured else [],
+                "watch_events": self.watch_steward.recent_events(10),
+                "intro_skip_count": len(intro_done) if isinstance(intro_done, dict) else 0,
+                "llm_configured": self.assistant.configured,
+                "llm_model": self.cfg.llm_model,
+                "queue_tasks": self.list_queue_tasks("active", limit=40),
+                "dead_seed_tasks": self.list_queue_tasks("dead_seed", limit=25),
+            }
+        )
+        if include_shows:
+            base["subscriptions"] = self.build_subscription_funnel()
+        return base
 
     def status_snapshot(self) -> dict:
         last_run = self.store.get_kv("last_run") or {}

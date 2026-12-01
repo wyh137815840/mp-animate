@@ -52,6 +52,10 @@ MoviePilot V2 插件。从动漫花园给追更名单补磁力，提交到 Movie
 - **秒级订阅响应**：每 15 秒轮询 MoviePilot `/api/v1/subscribe/`（并支持 `POST /webhook/mp` 0ms 唤醒），发现新动漫订阅后自动清空非空 `sites`（防 MP 重复下载），仅针对新增番剧立即检索提交离线并进入 60 秒高频整理窗口。
 - **多源并发防单点**：并发检索 **AnimeGarden JSON API** + **蜜柑计划 Mikan RSS** + **Nyaa RSS** + **AcgnX RSS** + **动漫花园 DMHY RSS**，按 40 位十六进制 InfoHash 归一化去重合并，内置单源连续失败 2 次自动熔断 300 秒。
 - **AV 同款 `.strm` 与直链跳转**：默认写出与 `av115scraper` 完全一致的 `Av115Scraper/redirect` 地址模板（兼容 MediaWarp `http_strm`），同时内置 `/redirect` 端点（保留空 `User-Agent` 签名 + `(pickcode, ua)` 600 秒缓存）。
+- **死种自愈与自动换源**：自动识别 115 云下载长期 0% 停滞或报错失败的死种，从 115 离线列表清理释放配额、永久拉黑该死种 `infohash`，并自动多源重搜改抓健康字幕组资源。
+- **自动片头片尾跳过（Intro/ED Skip）**：无需下载 GB 级正片，通过 ARM / AniList / Bangumi + AniSkip 匹配 OP/ED 时间轴并写入 Emby `Chapter API`，客户端自动弹出「跳过片头 / 片尾」按钮。
+- **观影感知管家 + Cursor AI 助手**：零配置监听 Emby 正在播放的剧集（同时支持 `POST /webhook/emby`），在观看第 `N` 集时静默预热第 `N+1` 集的 115 CDN 直链、简中外挂字幕与片头跳过标记；内置基于 `cursor/auto`（0 倍率免费极速）的自然语言控番助手。
+- **零构建单文件可视化驾驶舱**：浏览器直接打开 `http://<NAS>:8095/` 即可查看新番放送周历、订阅缺集漏斗、死种救援台、5 源状态雷达灯与 AI 控番侧栏。
 - **无损迁移**：`python -m standalone migrate --mp-db /path/to/user.db` 一键将原 MP 插件里的 `tasks`、`seen`、`history` 无损导入独立 WAL SQLite（`/data/anime115.db`）。
 
 ```bash

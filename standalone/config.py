@@ -108,6 +108,17 @@ class ServiceConfig:
     api_token: str = ""
     backup_keep: int = 7
 
+    # 死种自愈、自动跳过片头片尾、观影感知管家与 Cursor AI 助手
+    dead_seed_hours: int = 6
+    auto_heal_enabled: bool = True
+    heal_poll_seconds: int = 1800
+    intro_skip_enabled: bool = True
+    watch_steward_enabled: bool = True
+    watch_poll_seconds: int = 25
+    llm_base_url: str = "http://192.168.3.9:3430/v1"
+    llm_api_key: str = ""
+    llm_model: str = "cursor/auto"
+
     # 多站点启用顺序（逗号分隔）
     sources: list[str] = field(default_factory=lambda: ["anime_garden", "mikan", "nyaa", "acgnx", "dmhy"])
 
@@ -190,5 +201,18 @@ class ServiceConfig:
             organize_backoff=_as_bool(pick("ORGANIZE_BACKOFF", "organize_backoff", True), True),
             api_token=str(pick("API_TOKEN", "api_token", "")).strip(),
             backup_keep=max(1, _as_int(pick("BACKUP_KEEP", "backup_keep", 7), 7)),
+            dead_seed_hours=max(1, _as_int(pick("DEAD_SEED_HOURS", "dead_seed_hours", 6), 6)),
+            auto_heal_enabled=_as_bool(pick("AUTO_HEAL_ENABLED", "auto_heal", True), True),
+            heal_poll_seconds=max(300, _as_int(pick("HEAL_POLL_SECONDS", "heal_poll_seconds", 1800), 1800)),
+            intro_skip_enabled=_as_bool(pick("INTRO_SKIP_ENABLED", "intro_skip", True), True),
+            watch_steward_enabled=_as_bool(pick("WATCH_STEWARD_ENABLED", "watch_steward", True), True),
+            watch_poll_seconds=max(10, _as_int(pick("WATCH_POLL_SECONDS", "watch_poll_seconds", 25), 25)),
+            llm_base_url=str(pick("LLM_BASE_URL", "llm_base_url", "http://192.168.3.9:3430/v1")).strip().rstrip("/"),
+            llm_api_key=str(pick("LLM_API_KEY", "llm_api_key", "")).strip(),
+            llm_model=(
+                "cursor/auto"
+                if "qwen" in str(pick("LLM_MODEL", "llm_model", "cursor/auto")).lower()
+                else (str(pick("LLM_MODEL", "llm_model", "cursor/auto")).strip() or "cursor/auto")
+            ),
             sources=sources or ["dmhy"],
         )

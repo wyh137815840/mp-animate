@@ -161,6 +161,45 @@ class StandaloneTmdb:
                     due.append(pair)
         return due
 
+    def airing_meta(self, tmdb_id: int, moment: datetime | None = None) -> dict:
+        """读取或拉取番剧最近/下集播出日期与星期（0=周一..6=周日），供周历驾驶舱展示。"""
+        if not self.api_key or not tmdb_id:
+            return {}
+        today = shanghai_today(moment)
+        today_str = today.isoformat()
+        cache = (self.store.get_kv("tmdb_airing") if self.store else None) or {}
+        if not isinstance(cache, dict) or cache.get("day") != today_str:
+            self.airing_episodes_today(tmdb_id, moment)
+            cache = (self.store.get_kv("tmdb_airing") if self.store else None) or {}
+        shows_map = cache.get("shows") if isinstance(cache, dict) else {}
+        key = str(int(tmdb_id))
+        if not isinstance(shows_map, dict) or key not in shows_map:
+            self.airing_episodes_today(tmdb_id, moment)
+            cache = (self.store.get_kv("tmdb_airing") if self.store else None) or {}
+            shows_map = (cache.get("shows") if isinstance(cache, dict) else {}) or {}
+
+        rows = shows_map.get(key) or []
+        parsed_rows: list[tuple[date, int, int]] = []
+        for item in rows:
+            if not isinstance(item, (list, tuple)) or len(item) < 3:
+                continue
+            try:
+                d = date.fromisoformat(str(item[2]))
+                parsed_rows.append((d, int(item[0]), int(item[1])))
+            except ValueError:
+                continue
+        if not parsed_rows:
+            return {}
+        parsed_rows.sort(key=lambda x: x[0])
+        chosen = parsed_rows[-1]
+        return {
+            "air_date": chosen[0].isoformat(),
+            "weekday": chosen[0].weekday(),
+            "season": chosen[1],
+            "episode": chosen[2],
+            "is_recent_or_upcoming": (today - chosen[0]).days <= 21,
+        }
+
     def bounds_factory(self, moment: datetime | None = None):
         today: date = shanghai_today(moment)
         ids: dict[str, int] = {}

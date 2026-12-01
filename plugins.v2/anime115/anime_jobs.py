@@ -1193,10 +1193,10 @@ def _episode_blocked(seen: dict, pick: Pick, now: datetime) -> bool:
     previous = hashes.get(episodes.get(key, ""), {})
     if not previous:
         return False
-    if previous.get("status") in ("failed", "no_pack", "empty_pack"):
+    if previous.get("status") in ("failed", "no_pack", "empty_pack", "dead_seed"):
         # failed 是提交没成功；no_pack 是这一包在 115 上已经没了；
-        # empty_pack 是包在，但里面是空的（种子失效，下载没成功）。
-        # 三种都没拿到正片，要允许换个源再找一次。
+        # empty_pack 是包在，但里面是空的；dead_seed 是 0% 死种已清理并拉黑该 hash。
+        # 四种都没拿到正片，要允许换个源再找一次（旧 infohash 仍在 hashes 中被永久挡住）。
         return False
     span = getattr(pick, "pack", None) or None
     if span and int(span[1]) > int(span[0]):
@@ -1422,7 +1422,7 @@ def _plain_int(value) -> int | None:
 # empty_pack 是包在、但里面是空的（115 下载失败留下的空壳）。正片没下来，
 # 这一集还得找别的源，所以不算处理完，还要写回 seen 让下一轮换源重试。
 _ORGANIZE_DONE = {"moved", "no_video"}
-_ORGANIZE_DEAD = {"no_pack"}
+_ORGANIZE_DEAD = {"no_pack", "dead_seed", "archived"}
 _ORGANIZE_EMPTY = {"empty_pack"}
 _ORGANIZE_FINISHED = _ORGANIZE_DONE | _ORGANIZE_DEAD | _ORGANIZE_EMPTY
 

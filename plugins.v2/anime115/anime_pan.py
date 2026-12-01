@@ -238,10 +238,27 @@ class Pan115:
             if isinstance(inner, dict):
                 sources.append(inner)
         for source in sources:
-            for key in ("page", "page_count", "count"):
+            for key in ("page", "page_count", "count", "quota", "total"):
                 if key in source and key not in data:
                     data[key] = source[key]
         return {"data": data}
+
+    def delete_task(self, infohash: str | list[str], delete_files: bool = False) -> dict:
+        """从 115 云下载列表中删除任务（默认 flag=0 仅移除离线记录，不删网盘内文件）。"""
+        if isinstance(infohash, str):
+            hashes = [infohash.strip().lower()] if infohash.strip() else []
+        else:
+            hashes = [str(h).strip().lower() for h in (infohash or []) if str(h).strip()]
+        if not hashes:
+            return {}
+        client = self._client()
+        method = getattr(client, "clouddownload_task_del", None)
+        if method is None:
+            raise RuntimeError("p115client 没有 clouddownload_task_del")
+        payload: dict = {f"hash[{idx}]": h for idx, h in enumerate(hashes)}
+        payload["flag"] = 1 if delete_files else 0
+        res = method(payload)
+        return res if isinstance(res, dict) else {}
 
     def _child_dir(self, path: str, parent: str, name: str, fresh: bool = False, strict: bool = False) -> str:
         if not fresh and self._dirs.get(path):
@@ -405,6 +422,9 @@ class CookieSession:
 
     def list_offline(self, page: int = 1):
         return self.pan.list_tasks(page)
+
+    def delete_offline(self, infohash: str | list[str], delete_files: bool = False):
+        return self.pan.delete_task(infohash, delete_files=delete_files)
 
     def quota(self):
         """Cookie 路径不查开放平台配额。未知配额不拦提交。"""

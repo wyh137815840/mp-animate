@@ -907,5 +907,388 @@ class AuditSixIssuesFixesTest(unittest.TestCase):
                 svc.stop()
 
 
+class DeadSeedHealerTest(unittest.TestCase):
+    def test_classify_dead_seed_boundaries(self):
+        from standalone.healer import classify_dead_seed
+
+        now = 1_800_000_000.0
+        old_iso = datetime.fromtimestamp(now - 7 * 3600, tz=timezone.utc).isoformat()
+        fresh_iso = datetime.fromtimestamp(now - 2 * 3600, tz=timezone.utc).isoformat()
+
+        # 0% 超 6 小时 -> 死种
+        dead, why = classify_dead_seed({"status": "submitted", "at": old_iso}, {"status": 1, "percentDone": 0}, now_ts=now, dead_seed_hours=6)
+        self.assertTrue(dead)
+        self.assertIn("0%死种停滞", why)
+
+        # 0% 未满 6 小时 -> 继续等待
+        dead2, _ = classify_dead_seed({"status": "submitted", "at": fresh_iso}, {"status": 1, "percentDone": 0}, now_ts=now, dead_seed_hours=6)
+        self.assertFalse(dead2)
+
+        # status=-1 离线失败超过宽限期 -> 立即判死
+        fail_iso = datetime.fromtimestamp(now - 1800, tz=timezone.utc).isoformat()
+        dead3, why3 = classify_dead_seed({"status": "submitted", "at": fail_iso}, {"status": -1, "percentDone": 0}, now_ts=now, dead_seed_hours=6)
+        self.assertTrue(dead3)
+        self.assertIn("status=-1", why3)
+
+        # 已完成 (percentDone=100 或有 file_id) 绝不误判为死种
+        dead4, _ = classify_dead_seed({"status": "submitted", "at": old_iso}, {"status": 2, "percentDone": 100, "file_id": "999"}, now_ts=now, dead_seed_hours=6)
+        self.assertFalse(dead4)
+
+    def test_execute_heal_deletes_115_blacklists_dead_hash_and_regrabs_healthy_source(self):
+        import types
+        from anime115.anime_dmhy import Torrent
+        from anime115.anime_names import Show
+        from standalone.runner import AnimeService
+
+        dead_ih = "a" * 40
+        good_ih = "b" * 40
+        now_dt = datetime.now(timezone.utc)
+        old_iso = datetime.fromtimestamp(now_dt.timestamp() - 8 * 3600, tz=timezone.utc).isoformat()
+
+        deleted_hashes: list[tuple[str, bool]] = []
+        added_magnets: list[str] = []
+
+        class FakeSession:
+            cancel = None
+
+            def close(self):
+                pass
+
+            def check_login(self):
+                return True
+
+            def sleep(self, _s):
+                pass
+
+            def quota(self):
+                return {"data": {"surplus": 100}}
+
+            def list_dir(self, _p):
+                return []
+
+            def ensure_dir(self, p):
+                return types.SimpleNamespace(path=p, fileid="88888")
+
+            def list_offline(self, page=1):
+                return {
+                    "data": {
+                        "page": 1,
+                        "page_count": 1,
+                        "count": 1,
+                        "tasks": [{"info_hash": dead_ih, "status": 1, "percentDone": 0, "add_time": int(now_dt.timestamp() - 8 * 3600)}],
+                    }
+                }
+
+            def delete_offline(self, ih, delete_files=False):
+                deleted_hashes.append((ih, delete_files))
+                return {"state": True}
+
+            def add_offline(self, magnet, _folder):
+                added_magnets.append(magnet)
+                return {"state": True, "code": 0, "data": {}}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = ServiceConfig.load(
+                env={
+                    "ANIME115_DATA_DIR": tmp,
+                    "ANIME115_DB_PATH": str(Path(tmp) / "heal.db"),
+                    "DRY_RUN": "false",
+                    "WATCHLIST": "灵能百分百 | Mob Psycho 100 | season=3",
+                }
+            )
+            svc = AnimeService(cfg)
+            try:
+                svc.store.save_tasks([
+                    {
+                        "infohash": dead_ih,
+                        "show": "灵能百分百",
+                        "season": 3,
+                        "episode": 12,
+                        "title": "[UHA-WINGS][Mob Psycho 100 S3][12][1080p][CHS].mp4",
+                        "folder": "/离线下载/动漫/20261130",
+                        "status": "submitted",
+                        "at": old_iso,
+                    }
+                ])
+                svc.store.save_seen({
+                    "hashes": {
+                        dead_ih: {
+                            "at": old_iso,
+                            "show": "灵能百分百",
+                            "season": 3,
+                            "episode": 12,
+                            "status": "submitted",
+                            "folder": "/离线下载/动漫/20261130",
+                            "title": "[UHA-WINGS][Mob Psycho 100 S3][12][1080p][CHS].mp4",
+                        }
+                    },
+                    "episodes": {"灵能百分百|3|12": dead_ih},
+                })
+                svc._session = lambda: FakeSession()
+                svc.sources.search_show = lambda _s, cancel=None: [
+                    Torrent("[UHA-WINGS][Mob Psycho 100 S3][12][1080p][CHS].mp4", dead_ih, f"magnet:?xt=urn:btih:{dead_ih}", 450_000_000, now_dt),
+                    Torrent("[LoliHouse] Mob Psycho 100 III - 12 [WebRip 1080p][简繁内封].mkv", good_ih, f"magnet:?xt=urn:btih:{good_ih}", 520_000_000, now_dt),
+                ]
+
+                res = svc.execute_heal(dead_seed_hours=6, regrab=True)
+                self.assertTrue(res["ok"])
+                self.assertEqual(res["healed_count"], 1)
+                self.assertEqual(deleted_hashes, [(dead_ih, False)])
+                # 自动换源重抓应跳过被拉黑的 dead_ih，成功提交备用源 good_ih
+                self.assertEqual(res["regrab"]["submitted"], 1)
+                self.assertEqual(added_magnets, [f"magnet:?xt=urn:btih:{good_ih}"])
+
+                seen_after = svc.store.load_seen()
+                self.assertEqual(seen_after["hashes"][dead_ih]["status"], "dead_seed")
+                self.assertEqual(seen_after["episodes"]["灵能百分百|3|12"], good_ih)
+            finally:
+                svc.stop()
+
+
+class IntroSkipTest(unittest.TestCase):
+    def test_format_chapter_time_and_aniskip_validation(self):
+        from standalone.emby import format_chapter_time
+        from standalone.intro_skip import parse_aniskip_response
+
+        self.assertEqual(format_chapter_time(85.5), "00:01:25.500")
+        self.assertEqual(format_chapter_time(6.576), "00:00:06.576")
+
+        sample = {
+            "found": True,
+            "results": [
+                {"skipType": "op", "interval": {"startTime": 6.576, "endTime": 96.576}},
+                {"skipType": "ed", "interval": {"startTime": 1320.0, "endTime": 1410.0}},
+            ],
+        }
+        op, ed = parse_aniskip_response(sample, runtime_sec=1420.0)
+        self.assertEqual(op, (6.576, 96.576))
+        self.assertEqual(ed, (1320.0, 1410.0))
+
+        # 超出正片实际时长的异常时间轴应被过滤
+        op2, ed2 = parse_aniskip_response(sample, runtime_sec=1200.0)
+        self.assertEqual(op2, (6.576, 96.576))
+        self.assertIsNone(ed2)
+
+    def test_sync_episodes_writes_markers_and_persists_done_cache(self):
+        from standalone.emby import EmbyClient
+        from standalone.intro_skip import IntroSkipper
+
+        written_calls = []
+
+        class FakeEmby(EmbyClient):
+            def __init__(self):
+                super().__init__("http://emby.local:8096", "key")
+
+            def has_chapter_api(self, force_check=False):
+                return True
+
+            def list_library_episodes(self, library_name, fields=""):
+                return [
+                    {
+                        "Id": "4994",
+                        "SeriesName": "葬送的芙莉莲",
+                        "ParentIndexNumber": 1,
+                        "IndexNumber": 2,
+                        "RunTimeTicks": 14_400_000_000,
+                        "Chapters": [],
+                        "Path": "/media/动漫/葬送的芙莉莲 (2023)/Season 01/葬送的芙莉莲 - S01E02 - [Nekomoe] Sousou no Frieren [02].strm",
+                    }
+                ]
+
+            def set_intro_markers(self, item_id, op_range, ed_range=None, *, force=False):
+                written_calls.append((item_id, op_range, ed_range))
+                return {"action": "written", "item_id": str(item_id)}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store = StateStore(Path(tmp) / "intro.db")
+            skipper = IntroSkipper(FakeEmby(), store=store)
+            try:
+                skipper._arm_mal_ids = lambda tid: [52991] if tid == 209867 else []
+                skipper.fetch_skip_times = lambda mid, ep, runtime_sec=0.0: ((6.5, 96.5), (1325.0, 1415.0))
+
+                r1 = skipper.sync_episodes("动漫", show_meta_of=lambda _s, _sn: (209867, ["Sousou no Frieren"]))
+                self.assertTrue(r1["ok"])
+                self.assertEqual(r1["written"], 1)
+                self.assertEqual(len(written_calls), 1)
+
+                # 二次执行幂等跳过（命中 intro_skip_done 缓存）
+                r2 = skipper.sync_episodes("动漫", show_meta_of=lambda _s, _sn: (209867, ["Sousou no Frieren"]))
+                self.assertEqual(r2["written"], 0)
+                self.assertEqual(len(written_calls), 1)
+            finally:
+                skipper.close()
+
+
+class WatchStewardAndAssistantTest(unittest.TestCase):
+    def test_watch_steward_prewarms_next_episode_strm_and_near_end_refresh(self):
+        from standalone.runner import AnimeService
+        from standalone.steward import extract_pickcode_from_strm
+
+        with tempfile.TemporaryDirectory() as tmp:
+            strm_root = Path(tmp) / "media"
+            season_dir = strm_root / "葬送的芙莉莲 (2023)" / "Season 01"
+            season_dir.mkdir(parents=True)
+            ep1 = season_dir / "葬送的芙莉莲 - S01E01 - [VCB-Studio] Frieren [01][BDRip 1080p].strm"
+            ep2 = season_dir / "葬送的芙莉莲 - S01E02 - [VCB-Studio] Frieren [02][BDRip 1080p].strm"
+            ep1.write_text("https://mp.yuanhot.top:8443/api/v1/plugin/Av115Scraper/redirect?pickcode=abcd1234abcd12345&file_name=ep1.mkv\n", encoding="utf-8")
+            ep2.write_text("https://mp.yuanhot.top:8443/api/v1/plugin/Av115Scraper/redirect?pickcode=efgh5678efgh56789&file_name=ep2.mkv\n", encoding="utf-8")
+
+            pc, fname = extract_pickcode_from_strm(ep2)
+            self.assertEqual(pc, "efgh5678efgh56789")
+            self.assertEqual(fname, "ep2.mkv")
+
+            cfg = ServiceConfig.load(
+                env={
+                    "ANIME115_DATA_DIR": tmp,
+                    "ANIME115_DB_PATH": str(Path(tmp) / "w.db"),
+                    "STRM_ROOT": str(strm_root),
+                    "COOKIE_115": "UID=123_A1; CID=1; SEID=1",
+                }
+            )
+            svc = AnimeService(cfg)
+            resolved_calls: list[tuple[str, str]] = []
+            try:
+                svc.resolver.resolve = lambda code, ua="": (resolved_calls.append((code, ua)) or "https://cdn.115.com/ep2.mkv")
+                svc.subtitles.backfill_path = lambda p, aliases=(): {"action": "written", "path": str(p.with_suffix(".chi.default.ass"))}
+
+                # 阶段 1：开播 12% 触发下一集直链 + 简中字幕预热
+                r1 = svc.watch_steward.handle_playback_signal(
+                    path=str(ep1),
+                    series_name="葬送的芙莉莲",
+                    season=1,
+                    episode=1,
+                    progress_pct=12.0,
+                    user="wyh",
+                )
+                self.assertTrue(r1["prewarmed"])
+                self.assertEqual(resolved_calls, [("efgh5678efgh56789", "")])
+
+                # 同一阶段重复轮询不重复打 115
+                r_dup = svc.watch_steward.handle_playback_signal(
+                    path=str(ep1),
+                    series_name="葬送的芙莉莲",
+                    season=1,
+                    episode=1,
+                    progress_pct=35.0,
+                    user="wyh",
+                )
+                self.assertEqual(r_dup.get("cached_stage"), 1)
+                self.assertEqual(len(resolved_calls), 1)
+
+                # 阶段 2：播放到 80% 临近片尾再次续热直链，确保切集 0 延迟
+                r2 = svc.watch_steward.handle_playback_signal(
+                    path=str(ep1),
+                    series_name="葬送的芙莉莲",
+                    season=1,
+                    episode=1,
+                    progress_pct=80.0,
+                    user="wyh",
+                )
+                self.assertTrue(r2["prewarmed"])
+                self.assertEqual(len(resolved_calls), 2)
+                self.assertEqual(len(svc.watch_steward.recent_events()), 2)
+            finally:
+                svc.stop()
+
+    def test_cursor_model_guard_and_tool_execution_loop(self):
+        from unittest.mock import patch
+        from standalone.runner import AnimeService
+        from standalone.steward import normalize_cursor_model
+        from standalone.ui import render_cockpit_html
+
+        # 严禁使用 qwen，自动归一到 cursor/auto
+        self.assertEqual(normalize_cursor_model("qwen3.7-max"), "cursor/auto")
+        self.assertEqual(normalize_cursor_model(""), "cursor/auto")
+        self.assertEqual(normalize_cursor_model("grok-4.7@500k"), "cursor/grok-4.7@500k")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = ServiceConfig.load(
+                env={
+                    "ANIME115_DATA_DIR": tmp,
+                    "ANIME115_DB_PATH": str(Path(tmp) / "ast.db"),
+                    "LLM_BASE_URL": "http://192.168.3.9:3430/v1",
+                    "LLM_API_KEY": "test-key",
+                    "LLM_MODEL": "qwen4-max",
+                }
+            )
+            self.assertEqual(cfg.llm_model, "cursor/auto")
+            html = render_cockpit_html()
+            self.assertIn("cursor/auto", html)
+            self.assertNotIn("qwen", html.lower())
+
+            svc = AnimeService(cfg)
+            try:
+                svc.store.save_tasks([
+                    {
+                        "infohash": "c" * 40,
+                        "show": "测试番剧",
+                        "season": 1,
+                        "episode": 5,
+                        "title": "Test Ep5",
+                        "status": "submitted",
+                        "next_organize_at": 9999999999.0,
+                    }
+                ])
+                act_res = svc.task_action("cccccccc", "archive")
+                self.assertTrue(act_res["ok"])
+                self.assertEqual(svc.store.pending_task_count(), 0)
+
+                cap_res = svc.set_dynamic_season_cap("死神", 1, 366)
+                self.assertTrue(cap_res["ok"])
+                self.assertIn("死神|1=366", svc._merged_cap_overrides())
+
+                # 模拟 Magpie OpenAI 兼容端点两轮 tool_calls 交互
+                fake_responses = [
+                    {
+                        "model": "cursor/auto",
+                        "choices": [
+                            {
+                                "message": {
+                                    "content": None,
+                                    "tool_calls": [
+                                        {
+                                            "id": "call_1",
+                                            "type": "function",
+                                            "function": {"name": "get_system_overview", "arguments": "{}"},
+                                        }
+                                    ],
+                                }
+                            }
+                        ],
+                    },
+                    {
+                        "model": "cursor/auto",
+                        "choices": [{"message": {"content": "当前待整理队列为 0，服务运行正常。"}}],
+                    },
+                ]
+
+                class FakeResp:
+                    def __init__(self, data):
+                        self.status_code = 200
+                        self._data = data
+                        self.text = json.dumps(data)
+
+                    def json(self):
+                        return self._data
+
+                call_idx = {"i": 0}
+
+                def fake_post(self_client, url, headers=None, json=None):
+                    self.assertEqual(json["model"], "cursor/auto")
+                    idx = call_idx["i"]
+                    call_idx["i"] += 1
+                    return FakeResp(fake_responses[idx])
+
+                with patch("httpx.Client.post", new=fake_post):
+                    ans = svc.assistant.chat("查看服务状态", model="qwen-plus")
+                self.assertTrue(ans["ok"])
+                self.assertEqual(ans["model"], "cursor/auto")
+                self.assertEqual(len(ans["tool_traces"]), 1)
+                self.assertEqual(ans["tool_traces"][0]["tool"], "get_system_overview")
+                self.assertIn("0", ans["reply"])
+            finally:
+                svc.stop()
+
+
 if __name__ == "__main__":
     unittest.main()
