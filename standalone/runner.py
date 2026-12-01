@@ -69,6 +69,7 @@ class AnimeService:
         self.wake_organize = threading.Event()
         self._job_lock = threading.Lock()
         self._turbo_until = 0.0
+        self._turbo_hashes: set[str] = set()
         self._progress: dict = self.store.get_kv("progress") or {}
         self._known_sub_keys: set[str] | None = None
         self._threads: list[threading.Thread] = []
@@ -152,6 +153,7 @@ class AnimeService:
         season_caps: dict | None = None,
         max_submit: int | None = None,
         organize_backoff: bool | None = None,
+        turbo_hashes: set[str] | None = None,
     ) -> JobConfig:
         prefer = [s.strip() for s in self.cfg.fansub_prefer.split(",") if s.strip()]
         roots = [
@@ -192,6 +194,7 @@ class AnimeService:
             skip_owned=self.cfg.skip_owned,
             subtitle_enabled=self.cfg.subtitle_enabled,
             organize_backoff=self.cfg.organize_backoff if organize_backoff is None else organize_backoff,
+            turbo_hashes=set(turbo_hashes or ()),
             season_caps=season_caps or {},
         )
 
@@ -225,6 +228,10 @@ class AnimeService:
             payload["finished_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
             payload["elapsed_s"] = round(time.time() - started_wall, 2)
             self._report({"job": kind, "phase": "done" if payload.get("ok") else "failed", "dry_run": bool(payload.get("dry_run", self.cfg.dry_run))})
+            # 放送抢更每 15 分钟轮询一次，若本轮无报错且未提交新种，不挤占 runs 历史表与 last-run.json
+            if payload.get("trigger") == "airing_turbo" and payload.get("ok") and not (payload.get("submitted") or []):
+                log.info("任务 [%s/airing_turbo] 完成（耗时 %.1fs，暂无新出种）", kind, payload["elapsed_s"])
+                return payload
             summary = self.store.record_run(payload)
             summary["elapsed_s"] = payload["elapsed_s"]
             self._write_last_run_file(summary)
@@ -281,7 +288,12 @@ class AnimeService:
                 if submitted:
                     new_tasks = [new_task(row, result.get("inbox") or "", moment) for row in submitted]
                     self.store.save_tasks(new_tasks)
-                    # 有新离线任务提交！立即开启高频整理加速窗口并唤醒整理线程
+                    # 仅记录本轮新提交的 infohash 进入加速豁免集，避免唤醒已退避的老任务陪跑
+                    self._turbo_hashes.update(
+                        str(t.get("infohash") or "").strip().lower()
+                        for t in new_tasks
+                        if t.get("infohash")
+                    )
                     self._turbo_until = time.monotonic() + self.cfg.fast_organize_window_seconds
                     self.wake_organize.set()
             return result
@@ -303,10 +315,20 @@ class AnimeService:
             seen = self.store.load_seen()
             _, _, caps, _ = self.watcher.load_all(self.cfg.watchlist, self.cfg.season_cap_overrides)
             in_turbo = time.monotonic() < self._turbo_until
-            job_cfg = self._build_job_config(
-                season_caps=caps,
-                organize_backoff=False if in_turbo else self.cfg.organize_backoff,
-            )
+            if not in_turbo and self._turbo_hashes:
+                self._turbo_hashes.clear()
+            if in_turbo and self._turbo_hashes:
+                # 精确豁免本窗口内刚提交的新任务，老卡死任务继续遵守各自退避时间戳
+                job_cfg = self._build_job_config(
+                    season_caps=caps,
+                    organize_backoff=self.cfg.organize_backoff,
+                    turbo_hashes=self._turbo_hashes,
+                )
+            else:
+                job_cfg = self._build_job_config(
+                    season_caps=caps,
+                    organize_backoff=False if in_turbo else self.cfg.organize_backoff,
+                )
             session = self._session()
             try:
                 result = run_organize(tasks, session, job_cfg, report=self._report, seen=seen)

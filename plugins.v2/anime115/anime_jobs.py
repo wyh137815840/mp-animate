@@ -353,6 +353,8 @@ class JobConfig:
     subtitle_enabled: bool = True
     # 整理未命中/卡住时是否按指数退避拉长重试间隔（独立容器模式默认开启）
     organize_backoff: bool = False
+    # 高频整理窗口内刚提交的新任务 infohash 豁免集（免退避，同时不惊醒已退避的老任务）
+    turbo_hashes: set[str] = field(default_factory=set)
     # 每季的集数上限：{(剧名, 季): 集数}。用来挡住跨季绝对集数写错集。
     season_caps: dict = field(default_factory=dict)
 
@@ -688,6 +690,7 @@ def run_organize(tasks, session, config: JobConfig, report=None, seen=None) -> d
         _job_log(f"动漫 115 整理离线列表超时：{exc}", "warning")
         return _organize_status(config, pending, error=f"离线列表超时：{exc}", dirty=dirty, tasks=tasks, seen=seen)
     now_ts = time.time()
+    turbo_set = {str(h).strip().lower() for h in (config.turbo_hashes or ())}
     work = []
     for task in tasks:
         if not isinstance(task, dict) or task.get("status") in _ORGANIZE_DONE:
@@ -698,16 +701,31 @@ def run_organize(tasks, session, config: JobConfig, report=None, seen=None) -> d
             # 空壳包再扫也是空，不再进队列；但 seen 里的状态留着，
             # 下一轮 daily 会给这一集换个源重新找。
             continue
-        if config.organize_backoff and not config.dry_run:
-            next_at = float(task.get("next_organize_at") or 0)
-            if next_at > now_ts:
-                continue
         infohash = str(task.get("infohash") or "").lower()
         if not infohash:
             continue
+        is_turbo_task = infohash in turbo_set
+        if config.organize_backoff and not config.dry_run and not is_turbo_task:
+            next_at = float(task.get("next_organize_at") or 0)
+            if next_at > now_ts:
+                continue
         offline = listed.get(infohash)
         if offline is not None:
             if not _task_finished(offline):
+                if not config.dry_run:
+                    off_st = str(offline.get("status", offline.get("status_text", ""))).strip().lower()
+                    if off_st in {"-1", "3", "4", "fail", "failed", "error", "失败"}:
+                        fc = int(task.get("offline_fail_count") or 0) + 1
+                        task["offline_fail_count"] = fc
+                        if fc >= 3:
+                            task["status"] = "no_pack"
+                            task["organize_reason"] = "115 离线失败"
+                            dirty = True
+                            continue
+                    if config.organize_backoff and not is_turbo_task:
+                        _apply_organize_backoff(task)
+                        task["organize_reason"] = "115 离线未完成"
+                        dirty = True
                 continue
             work.append((task, offline))
             continue
@@ -728,6 +746,7 @@ def run_organize(tasks, session, config: JobConfig, report=None, seen=None) -> d
             _job_log("动漫 115 整理超过时间预算，剩下的任务留到下一轮", "warning")
             return _organize_status(config, [*pending, *moves], stopped=True, dirty=True, tasks=tasks, seen=seen)
         task, offline = pair
+        is_turbo_task = str(task.get("infohash") or "").lower() in turbo_set
         task["organize_attempted_at"] = time.time()
         task.pop("organize_reason", None)
         try:
@@ -735,7 +754,7 @@ def run_organize(tasks, session, config: JobConfig, report=None, seen=None) -> d
         except JobStopped:
             return _organize_status(config, [*pending, *moves], stopped=True, dirty=True, tasks=tasks, seen=seen)
         except Exception:
-            if config.organize_backoff and not config.dry_run:
+            if config.organize_backoff and not config.dry_run and not is_turbo_task:
                 _apply_organize_backoff(task)
             moves.append({"action": "leave", "reason": "整理失败", "task": task.get("infohash"), "nodes": []})
             _tell(report, job="organize", phase="running", dry_run=config.dry_run, index=index, total=len(work), current=task.get("title") or task.get("show") or "", result="整理失败", organized=organized, skipped=skipped, failed=failed + 1)
@@ -750,11 +769,11 @@ def run_organize(tasks, session, config: JobConfig, report=None, seen=None) -> d
                 organized += 1
             elif last.get("reason") in {"建不了目标目录", "移动失败", "整理失败"}:
                 failed += 1
-                if config.organize_backoff and not config.dry_run:
+                if config.organize_backoff and not config.dry_run and not is_turbo_task:
                     _apply_organize_backoff(task)
             else:
                 skipped += 1
-                if config.organize_backoff and not config.dry_run and task.get("status") not in (_ORGANIZE_DONE | _ORGANIZE_DEAD | _ORGANIZE_EMPTY):
+                if config.organize_backoff and not config.dry_run and not is_turbo_task and task.get("status") not in (_ORGANIZE_DONE | _ORGANIZE_DEAD | _ORGANIZE_EMPTY):
                     _apply_organize_backoff(task)
             _tell(
                 report,
@@ -2466,9 +2485,33 @@ def _has_title_bracket(name: str) -> bool:
     return False
 
 
+_EXTRA_SUBDIR_RE = re.compile(
+    r"^(?:pv|pvs|cm|cms|menu|menus|ncop.*|nced.*|op&ed|oped|sp|sps|special|specials|"
+    r"extra|extras|bonus|ova|oad|scans?|cds?|soundtrack|ost|特典|映像特典|故事板|storyboard.*)$",
+    re.IGNORECASE,
+)
+_RECAP_DECIMAL_EP_RE = re.compile(r"(?:[\[【\s\-_])0?\d{1,2}\.5(?=[\]】\s\-_.]|$)")
+
+
+def _in_extra_subdir(node: Node, pack_root: str) -> bool:
+    """判断文件是否位于整包目录内部的特典/花絮/故事板子目录中（不影响整包本身就是 OVA 的情况）。"""
+    if not pack_root or not getattr(node, "path", ""):
+        return False
+    root_norm = norm(pack_root).rstrip("/") + "/"
+    full_norm = norm(node.path)
+    if not full_norm.startswith(root_norm):
+        return False
+    rel_parts = full_norm[len(root_norm):].split("/")[:-1]
+    return any(_EXTRA_SUBDIR_RE.match(part.strip()) for part in rel_parts if part.strip())
+
+
 def _is_extra_video(name: str) -> bool:
-    """是不是花絮/宣传视频（PV、CM、MENU、NCOP/NCED、予告、SP 等）。"""
+    """是不是花絮/宣传视频（PV、CM、MENU、NCOP/NCED、予告、SP、.5总集篇、故事板等）。"""
     text = name or ""
+    if re.search(r"故事板|storyboard", text, re.IGNORECASE):
+        return True
+    if _RECAP_DECIMAL_EP_RE.search(text):
+        return True
     # Mini/SP 的编号是特别篇编号，不能与正片同号合并成“另一版本”。
     special = re.search(r"(?<![A-Za-z])(?:Mini|SP)[ _-]*[\[【]?\d+", text, re.IGNORECASE)
     if special:
@@ -2921,7 +2964,10 @@ def _resolve_episode(show: str, stated_season: int, fallback_season: int,
 def _decide_move(task: dict, files: list[Node], library: str, pack_name: str = "",
                  season_caps: dict = None) -> dict:
     # 整包优先：包里多集时按每集自己的集数拆开入库。
-    all_videos = [item for item in _real_videos(files) if not _is_extra_video(item.name)]
+    all_videos = [
+        item for item in _real_videos(files)
+        if not _is_extra_video(item.name) and not _in_extra_subdir(item, pack_name)
+    ]
     all_videos = _main_videos(all_videos)
     if len(all_videos) > 1:
         items = _pack_items(all_videos, task, pack_name, files, season_caps)
@@ -2930,13 +2976,28 @@ def _decide_move(task: dict, files: list[Node], library: str, pack_name: str = "
             season = items[0]["season"]
             cap = _season_cap(season_caps or {}, str(task.get("show") or ""), season)
             if cap and any(int(item.get("episode") or 0) > cap for item in items):
-                # 集数超出本季上限：多半是跨季的绝对集数（蓝光合集常见），不猜不搬。
-                return {
-                    "action": "leave",
-                    "reason": f"集数超出本季上限 {cap} 集",
-                    "task": task.get("infohash"),
-                    "nodes": [],
-                }
+                in_cap = [item for item in items if 0 < int(item.get("episode") or 0) <= cap]
+                overflow = len(items) - len(in_cap)
+                has_explicit_s = bool(_pack_seasons(pack_name or "")) or any(
+                    _content_season(v.name) == season
+                    for item in in_cap
+                    for v in (item.get("videos") or [item["video"]])
+                )
+                # 若包内完整包含本季 1..cap 全部正片、且仅多出少量尾缀特典集（如 [01-12+SP] 的第 13 集），
+                # 同时满足第 1 季或明确标出季号（防止把无季号第 1 季 12 集包误裁进 10 集的第 2 季），则仅放行 1..cap 正片。
+                if (
+                    [int(it["episode"]) for it in in_cap] == list(range(1, cap + 1))
+                    and 0 < overflow <= 4
+                    and (season == 1 or has_explicit_s)
+                ):
+                    items = in_cap
+                else:
+                    return {
+                        "action": "leave",
+                        "reason": f"集数超出本季上限 {cap} 集",
+                        "task": task.get("infohash"),
+                        "nodes": [],
+                    }
             dest_dir = join_path(join_path(library, show), f"Season {season:02d}")
             for item in items:
                 nodes = []

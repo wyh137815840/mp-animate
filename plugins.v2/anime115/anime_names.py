@@ -226,6 +226,14 @@ _SEASON_CN = re.compile(r"第\s*(\d{1,2}|十[一二三四五六七八九]?|[一�
 _SEASON_CN_PERIOD = re.compile(r"(?<![一二三四五六七八九十\d])(\d{1,2}|十[一二三四五六七八九]?|[一二三四五六七八九])\s*期")
 _SEASON_EN = re.compile(r"season\s*(\d{1,2})|(\d{1,2})\s*(?:st|nd|rd|th)\s*season", re.IGNORECASE)
 _S_SEASON_EPISODE = re.compile(r"(?<![0-9A-Za-z])S(\d{1,2})\s*[-–~]\s*(\d{1,3})(?![0-9A-Za-z])", re.IGNORECASE)
+# 动漫续作标题末尾常见大写罗马数字季号（Mob Psycho 100 III、哥布林殺手 II、Overlord IV）；
+# 仅认大写 II/III/IV（排除易误判的 I/V/X），且前面不能紧跟 OVA/Part/Vol 等非季词。
+_ROMAN_SEASON_MAP = {"II": 2, "III": 3, "IV": 4}
+_SEASON_ROMAN = re.compile(r"(?<![A-Za-z0-9])(II|III|IV)(?![A-Za-z0-9])")
+_ROMAN_NON_SEASON_PREFIX = re.compile(
+    r"(?:ova|oad|sp|vol\.?|volume|part|act|chapter|ep(?:isode)?|bd|disc|disk|type|ver\.?|mk|mark)\s*[-–.]?\s*$",
+    re.IGNORECASE,
+)
 # 整包范围：01-12、03~04。S/E 前缀（S2 - 05、S01E03）和 Season 2 - 05 里的季号不算。
 # 前后挡住数字和点，避免把日期（2024-2025、2024.01.15）和 5.1 这类数字当成范围。
 _EPISODE_RANGE = re.compile(
@@ -305,6 +313,10 @@ def _seasons_in_text(text: str) -> set[int]:
         found.add(int(matched.group(1) or matched.group(2)))
     for matched in _S_SEASON_EPISODE.finditer(text):
         found.add(int(matched.group(1)))
+    for matched in _SEASON_ROMAN.finditer(text):
+        prefix = text[:matched.start(1)]
+        if not _ROMAN_NON_SEASON_PREFIX.search(prefix):
+            found.add(_ROMAN_SEASON_MAP[matched.group(1)])
     found.discard(0)
     return found
 
@@ -351,13 +363,17 @@ def parse_episode_range(title: str) -> tuple[int, int] | None:
 
 def explicit_season(title: str) -> int | None:
     """标题里明确写出的季号。没写就返回空，不猜。"""
-    matched = _SEASON_MARKER.search(title or "")
-    if not matched:
-        return None
-    for token in matched.groups():
-        if not token:
-            continue
-        return _season_number(token)
+    text = title or ""
+    matched = _SEASON_MARKER.search(text)
+    if matched:
+        for token in matched.groups():
+            if not token:
+                continue
+            return _season_number(token)
+    for roman in _SEASON_ROMAN.finditer(text):
+        prefix = text[:roman.start(1)]
+        if not _ROMAN_NON_SEASON_PREFIX.search(prefix):
+            return _ROMAN_SEASON_MAP[roman.group(1)]
     return None
 
 

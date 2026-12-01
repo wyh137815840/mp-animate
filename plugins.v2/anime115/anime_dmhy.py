@@ -260,7 +260,7 @@ def select_one(
                         notes.append({"show": show.keyword, "title": torrent.title, "reason": "合集"})
                         continue
                     stated = explicit_season(torrent.title)
-                    season = stated or int(show.season or 1)
+                    season = stated or _pack_default_season(show, torrent.title)
                     if show.season and season != show.season:
                         notes.append({"show": show.keyword, "title": torrent.title, "reason": "季数不对"})
                         continue
@@ -273,7 +273,7 @@ def select_one(
                 continue
             # 整包：01-12 这种。范围包要先认季，再看是不是这一季的。
             first, second = pack
-            season = explicit_season(torrent.title) or int(show.season or 1)
+            season = explicit_season(torrent.title) or _pack_default_season(show, torrent.title)
             if show.season and season != show.season:
                 notes.append({"show": show.keyword, "title": torrent.title, "reason": "季数不对"})
                 continue
@@ -379,7 +379,20 @@ _SEASON_PACK_WORDS = (
     "全集", "合集", "整季", "全季", "完结", "完結", "complete", "collection",
     "bdrip", "bdr rip", "bd-box", "bdbox", "tv全集", "season",
 )
-_NOT_EPISODE_PACK = re.compile(r"OVA|特典|剧场版|劇場版|电影版|電影版|\bSP\b|预告|預告|片頭|片尾|NCOP|NCED", re.IGNORECASE)
+_NOT_EPISODE_PACK = re.compile(
+    r"OVA|OAD|特典|剧场版|劇場版|电影版|電影版|(?:^|[\s\[【(])(?:电影|電影)(?=[\s\]】)]|$)"
+    r"|\b(?:SP|Movie|Eiga)\b|预告|預告|片頭|片尾|NCOP|NCED",
+    re.IGNORECASE,
+)
+
+
+def _pack_default_season(show: Show, title: str) -> int:
+    """无明确季标记的整包默认归第 1 季；仅当靠续作专属别名（extra_aliases）命中时才沿用订阅季号。"""
+    if not show.season or show.season <= 1:
+        return 1
+    if show.extra_aliases and not title_matches(title, Show(keyword=show.keyword, aliases=list(show.aliases or ()))):
+        return int(show.season)
+    return 1
 
 
 # 标题第一段末尾粘着的集数，如「…于是10年后我成为了传说04」；前面不能紧贴英文字母（避免把 MP4/x264/HEVC10 尾数当集数）。

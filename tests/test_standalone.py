@@ -683,5 +683,229 @@ class ReviewFixesB1242a1Test(unittest.TestCase):
         self.assertEqual(list_calls.count("/动漫"), 2)
 
 
+class AuditSixIssuesFixesTest(unittest.TestCase):
+    def test_fix1_unfinished_offline_applies_backoff_and_failed_retires(self):
+        import time
+        from anime115.anime_jobs import JobConfig, run_organize
+
+        class _Sess:
+            def __init__(self, st_code):
+                self.st_code = st_code
+
+            def check_login(self):
+                return True
+
+            def list_offline(self, page=1):
+                if page > 1:
+                    return {"tasks": [], "page_count": 1}
+                return {
+                    "tasks": [{"info_hash": "1" * 40, "status": self.st_code, "percentDone": 0, "name": "Stalled"}],
+                    "page_count": 1,
+                }
+
+            def list_dir(self, _p):
+                return []
+
+            def sleep(self, _s):
+                pass
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store = StateStore(Path(tmp) / "a.db")
+            tasks = [{"infohash": "1" * 40, "show": "杜鹃的婚约", "season": 2, "episode": 11, "status": "submitted"}]
+            store.save_tasks(tasks)
+            self.assertEqual(store.due_pending_task_count(), 1)
+
+            cfg = JobConfig(dry_run=False, library_root="/动漫", organize_backoff=True)
+            res = run_organize(tasks, _Sess(1), cfg)
+            self.assertTrue(res["ok"])
+            store.save_tasks(tasks)
+            # 0% 死种任务也必须写入退避时间戳，避免 due_tasks 永远 > 0 每 5 分钟空翻页
+            self.assertEqual(store.due_pending_task_count(), 0)
+            self.assertEqual(tasks[0]["organize_reason"], "115 离线未完成")
+
+            # 115 明确报错状态连续 3 次后自动归档为 no_pack，释放死任务以便换源
+            fail_tasks = [{"infohash": "1" * 40, "show": "杜鹃的婚约", "season": 2, "episode": 11, "status": "submitted"}]
+            no_backoff_cfg = JobConfig(dry_run=False, library_root="/动漫", organize_backoff=False)
+            for _ in range(3):
+                run_organize(fail_tasks, _Sess(-1), no_backoff_cfg)
+            self.assertEqual(fail_tasks[0]["status"], "no_pack")
+
+    def test_fix2_turbo_hashes_only_exempt_new_tasks_not_sleeping_old_tasks(self):
+        import time
+        from anime115.anime_jobs import Node
+        from standalone.runner import AnimeService
+
+        probed_dirs = []
+
+        class _Sess:
+            def check_login(self):
+                return True
+
+            def list_offline(self, page=1):
+                if page > 1:
+                    return {"tasks": [], "page_count": 1}
+                return {
+                    "tasks": [
+                        {"info_hash": "a" * 40, "status": 2, "name": "OldStuck", "file_id": "1"},
+                        {"info_hash": "b" * 40, "status": 2, "name": "NewFresh", "file_id": "2"},
+                    ],
+                    "page_count": 1,
+                }
+
+            def list_dir(self, path):
+                probed_dirs.append(path)
+                if path in ("/离线下载/动漫/old", "/离线下载/动漫/new"):
+                    return [Node(path + "/Sub", "Sub", True)]
+                return []
+
+            def sleep(self, _s):
+                pass
+
+            def close(self):
+                pass
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = ServiceConfig.load(
+                env={
+                    "ANIME115_DATA_DIR": tmp,
+                    "ANIME115_DB_PATH": str(Path(tmp) / "a.db"),
+                    "ORGANIZE_BACKOFF": "true",
+                    "LIBRARY_ROOT": "/动漫",
+                }
+            )
+            svc = AnimeService(cfg)
+            try:
+                svc.watcher.load_all = lambda *a, **kw: ([], [], {}, [])
+                svc._session = lambda: _Sess()
+                svc.store.save_tasks([
+                    {
+                        "infohash": "a" * 40,
+                        "show": "老卡死番",
+                        "season": 1,
+                        "episode": 1,
+                        "inbox": "/离线下载/动漫/old",
+                        "status": "submitted",
+                        "organize_backoff_count": 5,
+                        "next_organize_at": time.time() + 43200,
+                    },
+                    {
+                        "infohash": "b" * 40,
+                        "show": "刚订阅新番",
+                        "season": 1,
+                        "episode": 1,
+                        "inbox": "/离线下载/动漫/new",
+                        "status": "submitted",
+                    },
+                ])
+                svc._turbo_hashes = {"b" * 40}
+                svc._turbo_until = time.monotonic() + 600
+                res = svc.execute_organize()
+                self.assertTrue(res["ok"])
+                # 仅处理了刚提交的新番 b*40，绝不把睡眠 12h 的老任务 a*40 拉出来探目录
+                self.assertEqual([m["task"] for m in res["moves"]], ["b" * 40])
+                self.assertNotIn("/离线下载/动漫/old", probed_dirs)
+                by_hash = {t["infohash"]: t for t in svc.store.load_tasks()}
+                self.assertNotIn("next_organize_at", by_hash["b" * 40])
+            finally:
+                svc.stop()
+
+    def test_fix3_movies_and_unlabeled_s1_packs_filtered_out(self):
+        from anime115.anime_dmhy import SearchOptions, Torrent, select_one
+        from anime115.anime_names import Show
+
+        now = datetime(2026, 12, 1, tzinfo=timezone.utc)
+        opts = SearchOptions(allow_batch=True, require_sub=False)
+
+        s_kono = Show(keyword="为美好的世界献上祝福！", aliases=["Konosuba"], season=1)
+        movie1 = Torrent("[7³ACG] 为美好的世界献上祝福！红传说/Konosuba The Movie Legend of Crimson [1080p][BDRip]", "1" * 40, "magnet:?xt=urn:btih:" + "1" * 40, 8_000_000_000, now)
+        picks1, _ = select_one(s_kono, [movie1], opts, now)
+        self.assertEqual(picks1, [])
+
+        s_goto = Show(keyword="五等分的新娘", aliases=["Go-toubun no Hanayome"], season=1)
+        movie2 = Torrent("[XKsub&LoliHouse] 电影 五等分的新娘 / Eiga Go-toubun no Hanayome [BDRip 1080p]", "2" * 40, "magnet:?xt=urn:btih:" + "2" * 40, 9_000_000_000, now)
+        picks2, _ = select_one(s_goto, [movie2], opts, now)
+        self.assertEqual(picks2, [])
+
+        # 订阅第 2 季时，无季标记的第 1 季整包不得被当成 S2 选入
+        s_maou_s2 = Show(keyword="异世界魔王与召唤少女的奴隶魔术", aliases=["Isekai Maou"], season=2)
+        s1_bd = Torrent("[H-Enc] 异世界魔王与召唤少女的奴隶魔术 / Isekai Maou (BDRip 1080p HEVC FLAC)", "3" * 40, "magnet:?xt=urn:btih:" + "3" * 40, 15_000_000_000, now)
+        picks3, notes3 = select_one(s_maou_s2, [s1_bd], opts, now)
+        self.assertEqual(picks3, [])
+        self.assertEqual(notes3[0]["reason"], "季数不对")
+
+    def test_fix4_pack_with_trailing_sp_and_storyboard_subdir_moves_valid_episodes(self):
+        from anime115.anime_jobs import Node, _decide_move
+
+        pack = "/离线下载/动漫/20261128/[LoliHouse] TenPuru [01-13][WebRip 1080p]"
+        files = [
+            Node(f"{pack}/[LoliHouse] TenPuru - {ep:02d} [WebRip 1080p].mkv", f"[LoliHouse] TenPuru - {ep:02d} [WebRip 1080p].mkv", False, 500_000_000)
+            for ep in range(1, 14)
+        ]
+        # 混入故事板子目录和 .5 总集篇，均应被自动忽略
+        files.append(Node(f"{pack}/故事板/[TenPuru][Storyboard][26].mkv", "[TenPuru][Storyboard][26].mkv", False, 200_000_000))
+        files.append(Node(f"{pack}/[LoliHouse] TenPuru - 07.5 [WebRip 1080p].mkv", "[LoliHouse] TenPuru - 07.5 [WebRip 1080p].mkv", False, 300_000_000))
+
+        caps = {("庙不可言", 1): 12}
+        d = _decide_move({"show": "庙不可言", "season": 1, "episode": 1, "title": "[LoliHouse] 庙不可言 / TenPuru [01-12+SP]"}, files, "/动漫", pack, caps)
+        self.assertEqual(d["action"], "move")
+        self.assertEqual([it["episode"] for it in d["items"]], list(range(1, 13)))
+
+        # 安全边界校验：无明确 S2 标记的 12 集包绝不能被裁成 1..10 塞进第 2 季
+        s1_files = [
+            Node(f"/pack/Isekai Maou - {ep:02d}.mkv", f"Isekai Maou - {ep:02d}.mkv", False, 500_000_000)
+            for ep in range(1, 13)
+        ]
+        d_refuse = _decide_move(
+            {"show": "异世界魔王", "season": 2, "episode": 0, "title": "异世界魔王 Isekai Maou BDRip"},
+            s1_files,
+            "/动漫",
+            "/pack/Isekai Maou BDRip",
+            {("异世界魔王", 2): 10},
+        )
+        self.assertEqual(d_refuse["action"], "leave")
+        self.assertIn("上限", d_refuse["reason"])
+
+    def test_fix5_roman_numeral_seasons_ii_iii_iv_parsed_accurately(self):
+        from anime115.anime_names import explicit_season, parse_episode
+
+        self.assertEqual(parse_episode("【悠哈璃羽字幕社】[灵能百分百_Mob Psycho 100 III][12][x264 1080p][CHT].mp4"), (3, 12))
+        self.assertEqual(parse_episode("[ANi] 哥布林殺手 II - 07 [1080P][Baha][WEB-DL][CHT].mp4"), (2, 7))
+        self.assertEqual(explicit_season("[Overlord IV][01-13][1080P]"), 4)
+        # OVA IV 中的罗马数字不能误当成第 4 季
+        self.assertIsNone(explicit_season("[八重樱字幕组][噬血狂袭 OVA IV][01-04][1080P]"))
+
+    def test_fix6_empty_airing_turbo_does_not_flood_recent_runs(self):
+        import types
+        from anime115.anime_names import Show
+        from standalone.runner import AnimeService
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = ServiceConfig.load(env={"ANIME115_DATA_DIR": tmp, "ANIME115_DB_PATH": str(Path(tmp) / "a.db")})
+            svc = AnimeService(cfg)
+            try:
+                svc.sources.search_show = lambda s, cancel=None: []
+                svc._session = lambda: type(
+                    "S",
+                    (),
+                    {
+                        "close": lambda self: None,
+                        "check_login": lambda self: True,
+                        "quota": lambda self: {"surplus": 100},
+                        "list_dir": lambda self, _p: [],
+                        "ensure_dir": lambda self, p: types.SimpleNamespace(path=p, fileid="12345"),
+                    },
+                )()
+                res = svc.run_shows_now([Show(keyword="佐藤同学", season=1)], {}, trigger="airing_turbo")
+                self.assertTrue(res["ok"])
+                # 未出种的空抢更不写入 runs 历史表
+                self.assertEqual(svc.store.recent_runs(10), [])
+                # 手动或定时 daily 仍正常记录历史
+                res2 = svc.run_shows_now([Show(keyword="佐藤同学", season=1)], {}, trigger="daily")
+                self.assertTrue(res2["ok"])
+                self.assertEqual(len(svc.store.recent_runs(10)), 1)
+            finally:
+                svc.stop()
+
+
 if __name__ == "__main__":
     unittest.main()
