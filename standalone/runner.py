@@ -199,6 +199,7 @@ class AnimeService:
                 max_episode_gb=self.cfg.max_episode_gb,
                 max_pack_gb=self.cfg.max_pack_gb,
                 fansub_prefer=prefer,
+                season_caps=season_caps or {},
             ),
             offline_gap_seconds=self.cfg.offline_gap_seconds,
             max_submit_per_run=max_submit or self.cfg.max_submit_per_run,

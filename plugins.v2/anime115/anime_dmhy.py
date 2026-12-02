@@ -128,6 +128,7 @@ class SearchOptions:
     max_pack_gb: int = 120
     fansub_prefer: list[str] = field(default_factory=list)
     bounds_of: Callable[[Show, int], tuple[int, int | None] | None] | None = None
+    season_caps: dict[tuple[str, int], int] = field(default_factory=dict)
 
 
 @dataclass
@@ -284,6 +285,10 @@ def select_one(
                     # 集数粘在标题末尾（如「…传说04」），按单集收。
                     stated = explicit_season(torrent.title)
                     season = stated or int(show.season or 1)
+                    if not stated and head:
+                        r_season, r_ep = _resolve_absolute_episode(show, 1, head, options)
+                        if r_season != 1:
+                            season, head = r_season, r_ep
                     if _season_mismatch(show, season, options):
                         notes.append({"show": show.keyword, "title": torrent.title, "reason": "季数不对"})
                         continue
@@ -320,7 +325,13 @@ def select_one(
                 continue
             # 整包：01-12 这种。范围包要先认季，再看是不是这一季的。
             first, second = pack
-            season = explicit_season(torrent.title) or _pack_default_season(show, torrent.title)
+            stated = explicit_season(torrent.title)
+            season = stated or _pack_default_season(show, torrent.title)
+            if (not stated or season == 1) and first > 0 and second >= first:
+                r_s1, r_e1 = _resolve_absolute_episode(show, season, first, options)
+                r_s2, r_e2 = _resolve_absolute_episode(show, season, second, options)
+                if r_s1 == r_s2 and r_s1 != season:
+                    season, first, second = r_s1, r_e1, r_e2
             if _season_mismatch(show, season, options):
                 notes.append({"show": show.keyword, "title": torrent.title, "reason": "季数不对"})
                 continue
@@ -339,6 +350,8 @@ def select_one(
                 packs[(season, first)] = pick
             continue
         season, episode = parsed
+        if season == 1 and episode > 0:
+            season, episode = _resolve_absolute_episode(show, season, episode, options)
         if _season_mismatch(show, season, options):
             notes.append({"show": show.keyword, "title": torrent.title, "reason": "季数不对"})
             continue
@@ -437,15 +450,83 @@ _NOT_EPISODE_PACK = re.compile(
 )
 
 
+def _show_season_caps(show: Show, caps: dict) -> dict[int, int]:
+    """提取该番剧各季集数上限 {season: total}（优先精确匹配 keyword，其次别名忽略大小写匹配）。"""
+    if not caps:
+        return {}
+    exact: dict[int, int] = {}
+    for (name, number), total in caps.items():
+        try:
+            sn = int(number)
+            sz = int(total)
+        except (TypeError, ValueError):
+            continue
+        if sn <= 0 or sz <= 0:
+            continue
+        if name == show.keyword:
+            exact[sn] = sz
+    if exact:
+        return exact
+    folded = {
+        n.strip().casefold()
+        for n in [show.keyword, *(show.aliases or ())]
+        if n and n.strip()
+    }
+    matched: dict[int, int] = {}
+    for (name, number), total in caps.items():
+        try:
+            sn = int(number)
+            sz = int(total)
+        except (TypeError, ValueError):
+            continue
+        if sn <= 0 or sz <= 0:
+            continue
+        if str(name or "").strip().casefold() in folded:
+            matched[sn] = sz
+    return matched
+
+
+def _resolve_absolute_episode(show: Show, season: int, episode: int, options: SearchOptions) -> tuple[int, int]:
+    """正向跨季换算：当种子未显式声明 S2+（默认/写 S1）且集号超过 S1 上限时，按 season_caps 换算为 (目标季, 季内集号)。
+
+    例：我推的孩子 S1=11, S2=13；绝对集号 12 -> (2, 1)，区间 12-24 -> S02E01-S02E13。
+    安全边界：
+    - 仅在 season == 1 且 episode > s1_cap 时触发；
+    - 必须从第 1 季起连续具备各季集数上限，缺前置季时不猜测。
+    """
+    if season != 1 or episode <= 0 or not options.season_caps:
+        return season, episode
+    mapping = _show_season_caps(show, options.season_caps)
+    s1_cap = mapping.get(1)
+    if not s1_cap or episode <= s1_cap:
+        return season, episode
+    total = 0
+    expected = 1
+    for sn in sorted(mapping):
+        if sn != expected:
+            return season, episode
+        size = mapping[sn]
+        if total < episode <= total + size:
+            return sn, episode - total
+        total += size
+        expected += 1
+    return season, episode
+
+
 def _season_mismatch(show: Show, season: int, options: SearchOptions) -> bool:
     """判断种子季号是否与订阅季号冲突。
 
     兼容「TMDB 单季大合集」场景（如 Re:0 S1=85 集、租借女友 S1=60 集、更衣人偶 S1=24 集）：
-    当且仅当订阅 S1、种子为 S2+、TMDB S1 总集数 >= 24 且 TMDB 不存在该季（bounds_of(show, season) is None）时放行。
+    当且仅当订阅 S1、种子为 S2+、TMDB S1 总集数 >= 24、TMDB 不存在该季（bounds_of(show, season) is None），
+    且订阅本身未将该季拆分进 season_caps（避免抢走分季订阅的 S2/S3，如我推的孩子）时放行。
     """
     if not show.season or season == show.season:
         return False
     if show.season == 1 and season >= 2 and options.bounds_of is not None:
+        if options.season_caps:
+            caps_map = _show_season_caps(show, options.season_caps)
+            if season in caps_map:
+                return True
         s1_bounds = options.bounds_of(show, 1)
         if s1_bounds is not None and (s1_bounds[0] or 0) >= 24:
             if options.bounds_of(show, season) is None:

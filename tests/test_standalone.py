@@ -1797,6 +1797,90 @@ class DeadHashPrefilterAndLlmFallbackTest(unittest.TestCase):
             self.assertEqual(d["action"], "move")
             self.assertEqual((d["season"], d["episode"]), (1, 7))
 
+    def test_forward_absolute_episode_selection_and_cross_season_isolation(self):
+        """正向绝对集号选片换算（如我推的孩子 S2 的 12-24 合集与单集 [15]）及分季隔离，不破坏反向单季大合集。"""
+        from datetime import datetime, timezone
+        from anime115.anime_dmhy import SearchOptions, Show, Torrent, select_one
+
+        now = datetime(2026, 12, 2, 12, 0, tzinfo=timezone.utc)
+        caps = {
+            ("【我推的孩子】", 1): 11,
+            ("【我推的孩子】", 2): 13,
+            ("【我推的孩子】", 3): 11,
+        }
+        # TMDB 将三季合为一季（35 集），bounds_of(2) 返回 None
+        tmdb_bounds = lambda _sh, sn: (35, 35) if sn == 1 else None
+        opts = SearchOptions(
+            resolution="1080",
+            require_sub=True,
+            allow_batch=True,
+            lookback_hours=100000,
+            bounds_of=tmdb_bounds,
+            season_caps=caps,
+        )
+        show_s2 = Show(keyword="【我推的孩子】", aliases=["我推的孩子", "Oshi no Ko"], season=2)
+        show_s1 = Show(keyword="【我推的孩子】", aliases=["我推的孩子", "Oshi no Ko"], season=1)
+
+        t_pack = Torrent(
+            "[桜都字幕组&7³ACG] 推しの子 (2024)/Oshi no Ko (2024)/我推的孩子 (2024) | 12-24 [简繁字幕] BDrip 1080p",
+            "1" * 40,
+            "magnet:?xt=urn:btih:" + "1" * 40,
+            18 * 1024 ** 3,
+            now,
+        )
+        t_single = Torrent(
+            "[桜都字幕组] 【我推的孩子】 / Oshi no Ko [15][1080p][简体内嵌]",
+            "2" * 40,
+            "magnet:?xt=urn:btih:" + "2" * 40,
+            650 * 1024 ** 2,
+            now,
+        )
+
+        # 1) S2 订阅应将 12-24 换算为 S02E01..E13，将 [15] 换算为 S02E04
+        picks_s2, _ = select_one(show_s2, [t_pack, t_single], opts, now)
+        by_ih = {p.torrent.infohash: p for p in picks_s2}
+        self.assertIn("1" * 40, by_ih)
+        self.assertEqual((by_ih["1" * 40].season, by_ih["1" * 40].episode, by_ih["1" * 40].pack), (2, 1, (1, 13)))
+        self.assertIn("2" * 40, by_ih)
+        self.assertEqual((by_ih["2" * 40].season, by_ih["2" * 40].episode), (2, 4))
+
+        # 2) S1 订阅不得因为 TMDB 单季大合集放行规则而抢走 S2 种子（season_caps 已显式拆分 S2）
+        picks_s1, notes_s1 = select_one(show_s1, [t_pack, t_single], opts, now)
+        self.assertEqual(picks_s1, [])
+        self.assertTrue(all(n["reason"] == "季数不对" for n in notes_s1))
+
+        # 3) 缺前置 S1 上限时绝不凭空猜测
+        opts_no_s1 = SearchOptions(
+            resolution="1080",
+            require_sub=True,
+            allow_batch=True,
+            lookback_hours=100000,
+            season_caps={("【我推的孩子】", 2): 13},
+        )
+        picks_missing_s1, _ = select_one(show_s2, [t_pack, t_single], opts_no_s1, now)
+        self.assertEqual(picks_missing_s1, [])
+
+        # 4) 反向单季大合集（Re:0 S1=85，season_caps 中无 S2）仍正常放行 S02 种子
+        re0_s1 = Show(keyword="Re:从零开始的异世界生活", aliases=["Re:Zero"], season=1)
+        re0_opts = SearchOptions(
+            resolution="1080",
+            require_sub=True,
+            allow_batch=True,
+            lookback_hours=100000,
+            bounds_of=lambda _sh, sn: (85, 85) if sn == 1 else None,
+            season_caps={("Re:从零开始的异世界生活", 1): 85},
+        )
+        re0_s2_torrent = Torrent(
+            "[LoliHouse] Re:Zero S02 - 01-13 [1080p 简繁内封]",
+            "3" * 40,
+            "magnet:?xt=urn:btih:" + "3" * 40,
+            10 * 1024 ** 3,
+            now,
+        )
+        re0_picks, _ = select_one(re0_s1, [re0_s2_torrent], re0_opts, now)
+        self.assertEqual(len(re0_picks), 1)
+        self.assertEqual(re0_picks[0].season, 2)
+
 
 if __name__ == "__main__":
     unittest.main()
