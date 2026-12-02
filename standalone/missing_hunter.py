@@ -1,4 +1,5 @@
-"""四层缺集清零引擎（Missing-Episode Hunter）：
+"""五层缺集清零引擎（Missing-Episode Hunter）：
+0. 云端到地自愈（115 已有片源但本地缺 .strm 时，安全扫描含嵌套合集目录并补生成标准 .strm + 原盘中文字幕，零下载秒补）；
 1. 校准并解锁假已入库（seen=moved 但本地与 115 均缺失）；
 2. 调用 MultiSourceAggregator.search_missing 突破前 100 条与一级源短路，按真实缺集全 5 源定向猎捕；
 3. 双轨选片：中字源优先 -> 若仍缺集则降级放行高口碑 BDRip/生肉单集或整季包（落盘后自动触发简中外挂字幕补全）；
@@ -15,6 +16,8 @@ from dataclasses import replace as dc_replace
 from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
+
+import httpx
 
 _PLUGIN_ROOT = Path(__file__).resolve().parents[1] / "plugins.v2" / "anime115"
 if "anime115" not in sys.modules:
@@ -35,12 +38,24 @@ from anime115.anime_jobs import (  # noqa: E402
     _call,
     _dated_inbox,
     _episode_blocked,
+    _is_extra_video,
+    _is_subtitle,
+    _is_video_file,
     _landed_in_cloud_download,
+    _list_dir,
     _pick_row,
+    _play_url,
     _remember,
+    _resolve_episode,
+    _subtitle_url,
+    commit_strm,
     new_task,
+    pickcode_of,
+    resolve_show_folder,
+    strm_relative,
+    strip_mount_prefix,
 )
-from anime115.anime_names import Show  # noqa: E402
+from anime115.anime_names import Show, parse_episode  # noqa: E402
 
 if TYPE_CHECKING:
     from .runner import AnimeService
@@ -52,6 +67,223 @@ _QUALITY_RAW_RE = re.compile(
     r"lowpower-raws|lp-raws|nix-raws|lilith-raws|skymoon-raws|bdrip|webrip|web-dl|1080p)",
     re.IGNORECASE,
 )
+_SKIP_CLOUD_DIR_RE = re.compile(
+    r"(?:^|[\s\[\(【（_-])(?:pv|cm|sp\d*|ova|oad|scans?|fonts?|menus?|ncop|nced|"
+    r"extras?|specials?|bonus|cds?|ost|soundtrack|特典|特典映像|扫图|字体)(?:$|[\s\]\)】）_-])",
+    re.IGNORECASE,
+)
+_SEASON_DIR_RE = re.compile(r"^Season\s*0*(\d+)$", re.IGNORECASE)
+
+
+def _sub_lang_rank(name: str) -> int:
+    """伴随字幕优先级：简体(3) > 简繁/通用中文(2) > 繁体(1) > 其他(0)。"""
+    low = (name or "").lower()
+    if any(k in low for k in (".sc.", ".scjp.", ".chs.", ".gb.", ".zh-cn.", "简体", "简日", "简中")):
+        return 3
+    if any(k in low for k in (".chi.", ".zh.", ".zho.", "简繁", "中字")):
+        return 2
+    if any(k in low for k in (".tc.", ".tcjp.", ".cht.", ".big5.", ".zh-tw.", "繁体", "繁體", "繁日")):
+        return 1
+    return 0
+
+
+def _pick_companion_subtitle(video_name: str, sibling_nodes: list[Any]) -> Any | None:
+    """在同一 115 目录下寻找与视频同名的最佳中文伴随外挂字幕。"""
+    stem = Path(video_name or "").stem.casefold()
+    if not stem:
+        return None
+    best_node = None
+    best_rank = -1
+    for node in sibling_nodes:
+        if getattr(node, "is_dir", False):
+            continue
+        name = str(getattr(node, "name", "") or "")
+        if not _is_subtitle(name):
+            continue
+        low = name.casefold()
+        if not (low.startswith(stem + ".") or Path(name).stem.casefold() == stem):
+            continue
+        rank = _sub_lang_rank(name)
+        if rank > best_rank and pickcode_of(node):
+            best_rank = rank
+            best_node = node
+    return best_node
+
+
+def heal_missing_strms_from_cloud(
+    session: Any,
+    job_cfg: JobConfig,
+    owned: _OwnedIndex,
+    show: Show,
+    season: int,
+    missing_episodes: list[int],
+    *,
+    max_depth: int = 3,
+    deadline: float | None = None,
+) -> dict[str, Any]:
+    """第 0 层自愈：扫描 115 库内该番剧的 Season 目录（含未展平合集子目录），
+    将「115 已有、本地缺 .strm」的正片直接补生成标准 .strm（及伴随中文字幕），不覆盖已有文件。
+    """
+    missing_set = {int(e) for e in (missing_episodes or []) if int(e) > 0}
+    if not missing_set or not (job_cfg.strm_root or "").strip() or not (job_cfg.library_root or "").strip():
+        return {"healed_episodes": [], "healed_strms": 0, "healed_subtitles": 0}
+    library = strip_mount_prefix(job_cfg.library_root, job_cfg.mount_prefix)
+    if not library or library == "/":
+        return {"healed_episodes": [], "healed_strms": 0, "healed_subtitles": 0}
+
+    # 复用 _OwnedIndex 的库根目录列表缓存，避免每部剧重复列 /动漫
+    if owned._folders is None:
+        try:
+            items = _list_dir(session, library, deadline)
+            owned._folders = [item.name for item in items if getattr(item, "is_dir", False)]
+        except Exception:
+            return {"healed_episodes": [], "healed_strms": 0, "healed_subtitles": 0}
+    if not owned._folders:
+        return {"healed_episodes": [], "healed_strms": 0, "healed_subtitles": 0}
+
+    # 汇总候选目录：精确/年份匹配 + 去标点匹配 + 别名匹配
+    cand_folders: list[str] = []
+    seen_f: set[str] = set()
+    for name_cand in [show.keyword, *(show.aliases or ())]:
+        if not name_cand:
+            continue
+        for f in owned._candidate_folders(name_cand):
+            if f not in seen_f:
+                seen_f.add(f)
+                cand_folders.append(f)
+        resolved, _ = resolve_show_folder(owned._folders, name_cand)
+        if resolved and resolved in owned._folders and resolved not in seen_f:
+            seen_f.add(resolved)
+            cand_folders.append(resolved)
+    if not cand_folders:
+        return {"healed_episodes": [], "healed_strms": 0, "healed_subtitles": 0}
+
+    min_bytes = max(0, int(job_cfg.min_episode_mb or 0)) * 1024 * 1024
+    caps = getattr(job_cfg, "season_caps", None) or {}
+    # ep -> (priority_tuple, folder_name, video_node, companion_sub_node)
+    best_by_ep: dict[int, tuple[tuple[int, int], str, Any, Any | None]] = {}
+
+    def _walk(folder_name: str, dir_path: str, depth: int) -> None:
+        if depth > max_depth:
+            return
+        if deadline is not None and time.monotonic() >= deadline:
+            return
+        try:
+            children = _list_dir(session, dir_path, deadline)
+        except Exception:
+            return
+        for node in children:
+            if getattr(node, "is_dir", False):
+                dname = str(getattr(node, "name", "") or "")
+                if depth < max_depth and not _SKIP_CLOUD_DIR_RE.search(dname):
+                    _walk(folder_name, getattr(node, "path", f"{dir_path}/{dname}"), depth + 1)
+                continue
+            vname = str(getattr(node, "name", "") or "")
+            if not _is_video_file(node) or _is_extra_video(vname):
+                continue
+            size = int(getattr(node, "size", 0) or 0)
+            if min_bytes and size and size < min_bytes:
+                continue
+            if not pickcode_of(node):
+                continue
+            parsed = parse_episode(vname)
+            if not parsed:
+                continue
+            p_season, p_ep = parsed
+            r_season, r_ep = _resolve_episode(show.keyword, p_season, int(season), p_ep, caps)
+            # 若所在目录本身就是目标 Season 目录，且文件没写季号/被归为第 1 季但集号在目标季范围内，归入目标季
+            if r_season != int(season):
+                if p_season == 1 and p_ep in missing_set and int(season) >= 2:
+                    r_season, r_ep = int(season), p_ep
+                else:
+                    continue
+            if r_ep not in missing_set:
+                continue
+            # 优先选顶层文件（depth 越小越好），同深度选体积更大的（高画质/BDRip）
+            prio = (-depth, size)
+            prev = best_by_ep.get(r_ep)
+            if prev is None or prio > prev[0]:
+                comp_sub = _pick_companion_subtitle(vname, children)
+                best_by_ep[r_ep] = (prio, folder_name, node, comp_sub)
+
+    for folder_name in cand_folders:
+        if deadline is not None and time.monotonic() >= deadline:
+            break
+        show_path = f"{library}/{folder_name}"
+        try:
+            sub_nodes = _list_dir(session, show_path, deadline)
+        except Exception:
+            continue
+        for sub in sub_nodes:
+            if not getattr(sub, "is_dir", False):
+                continue
+            m = _SEASON_DIR_RE.match(str(getattr(sub, "name", "") or "").strip())
+            if m and int(m.group(1)) == int(season):
+                _walk(folder_name, getattr(sub, "path", f"{show_path}/{sub.name}"), 0)
+
+    if not best_by_ep:
+        return {"healed_episodes": [], "healed_strms": 0, "healed_subtitles": 0}
+
+    healed_eps: list[int] = []
+    healed_strms = 0
+    healed_subs = 0
+    strm_root = Path(job_cfg.strm_root)
+    for ep in sorted(best_by_ep):
+        _, folder_name, video_node, comp_sub = best_by_ep[ep]
+        code = pickcode_of(video_node)
+        vname = str(getattr(video_node, "name", "") or "")
+        relative = strm_relative(folder_name, int(season), ep, vname)
+        target_path = strm_root / relative
+        # 严禁覆盖已有 .strm
+        if target_path.exists():
+            continue
+        try:
+            url = _play_url(job_cfg, code, vname)
+        except Exception as exc:
+            log.warning("云端自愈生成播放地址失败 [%s S%02dE%02d]: %s", show.keyword, season, ep, exc)
+            continue
+        if job_cfg.dry_run:
+            healed_eps.append(ep)
+            healed_strms += 1
+            continue
+        try:
+            written = commit_strm(job_cfg.strm_root, relative, url, cancel=getattr(session, "cancel", None))
+        except Exception as exc:
+            log.warning("云端自愈写 .strm 失败 [%s S%02dE%02d]: %s", show.keyword, season, ep, exc)
+            continue
+        healed_eps.append(ep)
+        healed_strms += 1
+        # 同步伴随中文字幕（若本地尚无同名前缀外挂字幕）
+        if comp_sub is not None and written:
+            sub_code = pickcode_of(comp_sub)
+            sub_name = str(getattr(comp_sub, "name", "") or "")
+            sub_ext = Path(sub_name).suffix.lower() or ".ass"
+            strm_p = Path(written)
+            sub_out = strm_p.with_name(f"{strm_p.stem}.chi.default{sub_ext}")
+            if sub_code and not sub_out.exists():
+                try:
+                    sub_url = _subtitle_url(job_cfg, sub_code, sub_name)
+                    resp = httpx.get(sub_url, headers={"User-Agent": ""}, timeout=25, follow_redirects=True)
+                    if resp.status_code == 200 and len(resp.content) > 200:
+                        sub_out.write_bytes(resp.content)
+                        healed_subs += 1
+                except Exception as sub_exc:
+                    log.debug("云端伴随字幕下载跳过 [%s S%02dE%02d]: %s", show.keyword, season, ep, sub_exc)
+
+    if healed_strms:
+        log.info(
+            "云端到地自愈完成：%s S%02d 补生成 %d 个 .strm（%s）及 %d 个伴随字幕",
+            show.keyword,
+            season,
+            healed_strms,
+            ",".join(f"E{e:02d}" for e in healed_eps),
+            healed_subs,
+        )
+    return {
+        "healed_episodes": healed_eps,
+        "healed_strms": healed_strms,
+        "healed_subtitles": healed_subs,
+    }
 
 
 def pick_covered_missing(pick: Pick, missing_set: set[int]) -> set[int]:
@@ -228,6 +460,8 @@ def run_missing_hunter(
     submit_cap = max(1, int(max_submit or service.cfg.max_submit_per_run))
 
     unlocked_total = 0
+    healed_strms_total = 0
+    healed_subs_total = 0
     candidate_picks: list[Pick] = []
     fallback_total = 0
     per_show_log: list[dict[str, Any]] = []
@@ -237,109 +471,156 @@ def run_missing_hunter(
         if isinstance(row, dict) and row.get("status") in {"failed", "no_pack", "empty_pack", "dead_seed", "missing_retry"}
     }
 
-    for row in targets:
-        if service.cancel.is_set():
-            break
-        sname = str(row["show"])
-        snum = int(row["season"])
-        miss_eps = [int(e) for e in (row.get("missing_episodes") or [])]
-        show_obj = show_map.get((sname, snum)) or Show(keyword=sname, season=snum)
-
-        unlocked = unlock_false_moved_seen(seen, sname, snum, miss_eps)
-        unlocked_total += unlocked
-        if unlocked:
-            dead_hashes = {
-                str(ih).strip().lower()
-                for ih, hrow in (seen.get("hashes") or {}).items()
-                if isinstance(hrow, dict) and hrow.get("status") in {"failed", "no_pack", "empty_pack", "dead_seed", "missing_retry"}
-            }
-
-        raw_torrents = service.sources.search_missing(show_obj, miss_eps, cancel=service.cancel)
-        torrents = [t for t in raw_torrents if str(t.infohash or "").strip().lower() not in dead_hashes]
-        picks, fb_cnt = select_missing_picks(
-            show_obj,
-            torrents,
-            miss_eps,
-            job_cfg.search,
-            moment,
-            allow_raw_fallback=allow_raw_fallback,
-        )
-        fallback_total += fb_cnt
-
-        # 若正则双轨后仍有未覆盖缺集，且已启用低成本 LLM 兜底解析，则批量捞回异名/缩写候选
-        covered_now: set[int] = set()
-        picked_hashes = {(p.torrent.infohash or "").lower() for p in picks}
-        miss_set = set(miss_eps)
-        for p in picks:
-            covered_now.update(pick_covered_missing(p, miss_set))
-        still_uncovered = sorted(miss_set - covered_now)
-        llm_rescued = 0
-        if still_uncovered and getattr(service, "llm_parser", None) and service.llm_parser.configured:
-            leftover = [t for t in torrents if (t.infohash or "").lower() not in picked_hashes]
-            for t_obj, r_sn, r_ep in service.llm_parser.rescue_missing_candidates(sname, snum, still_uncovered, leftover):
-                if (t_obj.infohash or "").lower() in picked_hashes:
-                    continue
-                picks.append(Pick(sname, r_sn, r_ep, t_obj, 25))
-                picked_hashes.add((t_obj.infohash or "").lower())
-                llm_rescued += 1
-
-        unblocked = [p for p in picks if not _episode_blocked(seen, p, moment)]
-        candidate_picks.extend(unblocked)
-        per_show_log.append(
-            {
-                "show": sname,
-                "season": snum,
-                "missing_count": len(miss_eps),
-                "torrents_found": len(torrents),
-                "picks_selected": len(unblocked),
-                "raw_fallback": fb_cnt,
-                "llm_rescued": llm_rescued,
-                "unlocked_moved": unlocked,
-            }
-        )
-
     inbox = _dated_inbox(job_cfg, moment)
     submitted: list[dict[str, Any]] = []
     notes: list[dict[str, Any]] = []
 
-    if job_cfg.dry_run:
-        return {
-            "ok": True,
-            "dry_run": True,
-            "trigger": trigger,
-            "scanned_shows": len(targets),
-            "unlocked_false_moved": unlocked_total,
-            "picks": [_pick_row(p) for p in candidate_picks[:submit_cap]],
-            "submitted": [],
-            "fallback_raw_picks": fallback_total,
-            "per_show": per_show_log,
-        }
-
-    session = service._session()
+    session = None if job_cfg.dry_run else service._session()
+    owned: _OwnedIndex | None = None
     try:
-        logged_in = _call(session, session.check_login)
-        if not logged_in:
-            return {"ok": False, "error": "115 未登录", "trigger": trigger, "submitted": [], "per_show": per_show_log}
+        if session is not None:
+            logged_in = _call(session, session.check_login)
+            if not logged_in:
+                return {"ok": False, "error": "115 未登录", "trigger": trigger, "submitted": [], "per_show": per_show_log}
+            owned_deadline = time.monotonic() + _OWNED_CHECK_BUDGET
+            owned = _OwnedIndex(session, job_cfg, deadline=owned_deadline)
 
-        owned_deadline = time.monotonic() + _OWNED_CHECK_BUDGET
-        owned = _OwnedIndex(session, job_cfg, deadline=owned_deadline) if job_cfg.skip_owned else None
+        for row in targets:
+            if service.cancel.is_set():
+                break
+            sname = str(row["show"])
+            snum = int(row["season"])
+            miss_eps = [int(e) for e in (row.get("missing_episodes") or [])]
+            show_obj = show_map.get((sname, snum)) or Show(keyword=sname, season=snum)
+
+            # 第 0 层：云端到地自愈（115 已有片源含嵌套子目录，直接零下载补生成标准 .strm + 伴随中文字幕）
+            healed_strms = 0
+            healed_subs = 0
+            if session is not None and owned is not None and miss_eps:
+                try:
+                    heal_res = heal_missing_strms_from_cloud(
+                        session,
+                        job_cfg,
+                        owned,
+                        show_obj,
+                        snum,
+                        miss_eps,
+                        deadline=owned._deadline,
+                    )
+                    healed_eps = set(heal_res.get("healed_episodes") or [])
+                    healed_strms = int(heal_res.get("healed_strms") or 0)
+                    healed_subs = int(heal_res.get("healed_subtitles") or 0)
+                    healed_strms_total += healed_strms
+                    healed_subs_total += healed_subs
+                    if healed_eps:
+                        miss_eps = [e for e in miss_eps if e not in healed_eps]
+                except Exception as heal_exc:
+                    log.warning("云端到地自愈异常 [%s S%02d]: %s", sname, snum, heal_exc)
+
+            if not miss_eps:
+                per_show_log.append(
+                    {
+                        "show": sname,
+                        "season": snum,
+                        "missing_count": 0,
+                        "healed_strms": healed_strms,
+                        "healed_subtitles": healed_subs,
+                        "torrents_found": 0,
+                        "picks_selected": 0,
+                        "raw_fallback": 0,
+                        "llm_rescued": 0,
+                        "unlocked_moved": 0,
+                    }
+                )
+                continue
+
+            unlocked = unlock_false_moved_seen(seen, sname, snum, miss_eps)
+            unlocked_total += unlocked
+            if unlocked:
+                dead_hashes = {
+                    str(ih).strip().lower()
+                    for ih, hrow in (seen.get("hashes") or {}).items()
+                    if isinstance(hrow, dict) and hrow.get("status") in {"failed", "no_pack", "empty_pack", "dead_seed", "missing_retry"}
+                }
+
+            raw_torrents = service.sources.search_missing(show_obj, miss_eps, cancel=service.cancel)
+            torrents = [t for t in raw_torrents if str(t.infohash or "").strip().lower() not in dead_hashes]
+            picks, fb_cnt = select_missing_picks(
+                show_obj,
+                torrents,
+                miss_eps,
+                job_cfg.search,
+                moment,
+                allow_raw_fallback=allow_raw_fallback,
+            )
+            fallback_total += fb_cnt
+
+            # 若正则双轨后仍有未覆盖缺集，且已启用低成本 LLM 兜底解析，则批量捞回异名/缩写候选
+            covered_now: set[int] = set()
+            picked_hashes = {(p.torrent.infohash or "").lower() for p in picks}
+            miss_set = set(miss_eps)
+            for p in picks:
+                covered_now.update(pick_covered_missing(p, miss_set))
+            still_uncovered = sorted(miss_set - covered_now)
+            llm_rescued = 0
+            if still_uncovered and getattr(service, "llm_parser", None) and service.llm_parser.configured:
+                leftover = [t for t in torrents if (t.infohash or "").lower() not in picked_hashes]
+                for t_obj, r_sn, r_ep in service.llm_parser.rescue_missing_candidates(sname, snum, still_uncovered, leftover):
+                    if (t_obj.infohash or "").lower() in picked_hashes:
+                        continue
+                    picks.append(Pick(sname, r_sn, r_ep, t_obj, 25))
+                    picked_hashes.add((t_obj.infohash or "").lower())
+                    llm_rescued += 1
+
+            unblocked = [p for p in picks if not _episode_blocked(seen, p, moment)]
+            candidate_picks.extend(unblocked)
+            per_show_log.append(
+                {
+                    "show": sname,
+                    "season": snum,
+                    "missing_count": len(miss_eps),
+                    "healed_strms": healed_strms,
+                    "healed_subtitles": healed_subs,
+                    "torrents_found": len(torrents),
+                    "picks_selected": len(unblocked),
+                    "raw_fallback": fb_cnt,
+                    "llm_rescued": llm_rescued,
+                    "unlocked_moved": unlocked,
+                }
+            )
+
+        if job_cfg.dry_run:
+            return {
+                "ok": True,
+                "dry_run": True,
+                "trigger": trigger,
+                "scanned_shows": len(targets),
+                "unlocked_false_moved": unlocked_total,
+                "healed_strms": healed_strms_total,
+                "healed_subtitles": healed_subs_total,
+                "picks": [_pick_row(p) for p in candidate_picks[:submit_cap]],
+                "submitted": [],
+                "fallback_raw_picks": fallback_total,
+                "per_show": per_show_log,
+            }
 
         chosen: list[Pick] = []
+        skip_owned_index = owned if job_cfg.skip_owned else None
         for pick in candidate_picks:
             if len(chosen) >= submit_cap:
                 break
             if _episode_blocked(seen, pick, moment):
                 continue
-            if owned is not None:
+            if skip_owned_index is not None:
                 try:
-                    if owned.has(pick) is True:
+                    if skip_owned_index.has(pick) is True:
                         notes.append({"show": pick.show, "title": pick.torrent.title, "reason": "115库里已有这一集"})
                         continue
                 except Exception:
                     pass
             chosen.append(pick)
 
-        if chosen:
+        if chosen and session is not None:
             folder = _call(session, lambda: session.ensure_dir(inbox))
             fileid = getattr(folder, "fileid", "") if folder is not None else ""
             if not fileid:
@@ -365,7 +646,8 @@ def run_missing_hunter(
                 _remember(seen, pick, moment, inbox)
                 submitted.append(_pick_row(pick))
     finally:
-        session.close()
+        if session is not None:
+            session.close()
 
     if unlocked_total > 0 or submitted:
         service.store.save_seen(seen)
@@ -377,6 +659,11 @@ def run_missing_hunter(
         )
         service._turbo_until = time.monotonic() + service.cfg.fast_organize_window_seconds
         service.wake_organize.set()
+    if healed_strms_total > 0 and getattr(service, "emby", None) and service.emby.configured:
+        try:
+            service.emby.refresh_library(service.cfg.emby_library)
+        except Exception:
+            pass
 
     service._funnel_cache = (0.0, [])
     return {
@@ -386,6 +673,8 @@ def run_missing_hunter(
         "inbox": inbox,
         "scanned_shows": len(targets),
         "unlocked_false_moved": unlocked_total,
+        "healed_strms": healed_strms_total,
+        "healed_subtitles": healed_subs_total,
         "submitted": submitted,
         "fallback_raw_picks": fallback_total,
         "notes": notes,

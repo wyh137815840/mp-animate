@@ -130,3 +130,4 @@ python -m unittest discover -s tests
    - 正向（MP 分季订阅、字幕组用绝对集号连着数，如《我推的孩子》S1=11/S2=13 发片写 `12-24` 或 `[15]`）：**选片阶段**由 `anime_dmhy._resolve_absolute_episode` + `SearchOptions.season_caps` 换算为 `S02E01-E13` / `S02E04`，**整理阶段**由 `anime_jobs._resolve_episode` + `season_caps` 换算入库；
    - 反向（TMDB 单季大合集、字幕组分季编号，如《Re:0》S1=85、《租借女友》S1=60、《更衣人偶》S1=24，TMDB 不存在 S2/S3 且 `season_caps` 未拆分该季）：由 `anime_dmhy._season_mismatch` 在确认 `show.season == 1`、`season not in season_caps`、`bounds_of(show, 1)[0] >= 24` 且 `bounds_of(show, season) is None` 时放行 S2+ 种子，绝不误伤正常分季番。
 9. **正片准入门槛**：禁止用大体积阈值（如 150MB）充当正片判定，统一采用「语义黑名单（音乐/OST/PV/CM/广告）+ 外语字幕黑名单 + 15MB 物理防伪底线 + 整理阶段视频白名单」四维准入。
+10. **云端到地自愈（`missing_hunter` 第 0 层）**：在 5 源搜片前优先扫描 115 `/动漫` 对应番剧的 `Season XX`（含最大深度 3 的未展平合集子目录，跳过 PV/特典/Scans/Fonts），对「115 已有但本地缺 `.strm`」的正片自动补生成标准 `.strm` 与简体优先伴随外挂字幕（绝不覆盖已有文件）并刷新 Emby，彻底消除“115库里已有这一集”导致的假缺集死循环。

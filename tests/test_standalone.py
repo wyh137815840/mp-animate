@@ -1881,6 +1881,125 @@ class DeadHashPrefilterAndLlmFallbackTest(unittest.TestCase):
         self.assertEqual(len(re0_picks), 1)
         self.assertEqual(re0_picks[0].season, 2)
 
+    def test_heal_missing_strms_from_cloud_nested_pack_and_companion_sub(self):
+        """第 0 层自愈：115 嵌套合集子目录已有正片但本地缺 .strm 时自动补生成标准 .strm + 简体伴随字幕，绝不覆盖已有文件且跳过 PV/特典目录。"""
+        from unittest.mock import patch
+        from anime115.anime_jobs import JobConfig, Node, _OwnedIndex
+        from anime115.anime_names import Show
+        from standalone.missing_hunter import heal_missing_strms_from_cloud
+
+        with tempfile.TemporaryDirectory() as tmp:
+            strm_root = Path(tmp) / "media"
+            # 预先存在 E01 .strm，验证绝不覆盖
+            existing_dir = strm_root / "【我推的孩子】 (2023)" / "Season 02"
+            existing_dir.mkdir(parents=True, exist_ok=True)
+            existing_strm = existing_dir / "【我推的孩子】 (2023) - S02E01 - [DBD-Raws][Oshi no Ko S2][01].strm"
+            existing_strm.write_text("KEEP_EXISTING\n", encoding="utf-8")
+
+            tree = {
+                "/动漫": [Node("/动漫/【我推的孩子】 (2023)", "【我推的孩子】 (2023)", True, 0)],
+                "/动漫/【我推的孩子】 (2023)": [Node("/动漫/【我推的孩子】 (2023)/Season 02", "Season 02", True, 0)],
+                "/动漫/【我推的孩子】 (2023)/Season 02": [
+                    Node(
+                        "/动漫/【我推的孩子】 (2023)/Season 02/[DBD-Raws] 01-13TV全集",
+                        "[DBD-Raws] 01-13TV全集",
+                        True,
+                        0,
+                    ),
+                ],
+                "/动漫/【我推的孩子】 (2023)/Season 02/[DBD-Raws] 01-13TV全集": [
+                    Node(
+                        "/动漫/【我推的孩子】 (2023)/Season 02/[DBD-Raws] 01-13TV全集/PV",
+                        "PV",
+                        True,
+                        0,
+                    ),
+                    Node(
+                        "/动漫/【我推的孩子】 (2023)/Season 02/[DBD-Raws] 01-13TV全集/[DBD-Raws][Oshi no Ko S2][01].mkv",
+                        "[DBD-Raws][Oshi no Ko S2][01].mkv",
+                        False,
+                        800 * 1024 * 1024,
+                        raw={"pc": "pc_ep01"},
+                    ),
+                    Node(
+                        "/动漫/【我推的孩子】 (2023)/Season 02/[DBD-Raws] 01-13TV全集/[DBD-Raws][Oshi no Ko S2][04].mkv",
+                        "[DBD-Raws][Oshi no Ko S2][04].mkv",
+                        False,
+                        850 * 1024 * 1024,
+                        raw={"pc": "pc_ep04"},
+                    ),
+                    Node(
+                        "/动漫/【我推的孩子】 (2023)/Season 02/[DBD-Raws] 01-13TV全集/[DBD-Raws][Oshi no Ko S2][04].tcjp.ass",
+                        "[DBD-Raws][Oshi no Ko S2][04].tcjp.ass",
+                        False,
+                        120_000,
+                        raw={"pc": "pc_sub_tc"},
+                    ),
+                    Node(
+                        "/动漫/【我推的孩子】 (2023)/Season 02/[DBD-Raws] 01-13TV全集/[DBD-Raws][Oshi no Ko S2][04].scjp.ass",
+                        "[DBD-Raws][Oshi no Ko S2][04].scjp.ass",
+                        False,
+                        125_000,
+                        raw={"pc": "pc_sub_sc"},
+                    ),
+                ],
+                "/动漫/【我推的孩子】 (2023)/Season 02/[DBD-Raws] 01-13TV全集/PV": [
+                    Node(
+                        "/动漫/【我推的孩子】 (2023)/Season 02/[DBD-Raws] 01-13TV全集/PV/[DBD-Raws][Oshi no Ko S2][05].mkv",
+                        "[DBD-Raws][Oshi no Ko S2][05].mkv",
+                        False,
+                        100 * 1024 * 1024,
+                        raw={"pc": "pc_pv05"},
+                    ),
+                ],
+            }
+
+            class FakeSess:
+                cancel = None
+
+                def list_dir(self, path):
+                    return tree.get(path, [])
+
+            cfg = JobConfig(
+                dry_run=False,
+                library_root="/动漫",
+                strm_root=str(strm_root),
+                play_base="https://mp.yuanhot.top:8443/api/v1/plugin/Av115Scraper/redirect?pickcode={pickcode}&file_name={filename}",
+                play_base_lan="http://192.168.3.9:3000/api/v1/plugin/Av115Scraper/redirect?pickcode={pickcode}&file_name={filename}",
+                min_episode_mb=15,
+                season_caps={("【我推的孩子】", 1): 11, ("【我推的孩子】", 2): 13},
+            )
+            sess = FakeSess()
+            owned = _OwnedIndex(sess, cfg)
+            show = Show(keyword="【我推的孩子】", aliases=["我推的孩子"], season=2)
+
+            requested_sub_urls = []
+
+            class FakeSubResp:
+                status_code = 200
+                content = b"[Script Info]\nTitle: Simplified Chinese\n" + b"A" * 300
+
+            def fake_get(url, headers=None, timeout=None, follow_redirects=None):
+                requested_sub_urls.append(url)
+                return FakeSubResp()
+
+            with patch("standalone.missing_hunter.httpx.get", side_effect=fake_get):
+                res = heal_missing_strms_from_cloud(sess, cfg, owned, show, 2, [1, 4, 5])
+
+            # E01 已存在不覆盖；E05 在 PV 子目录应被跳过；仅 E04 被自愈且优先拉取 .scjp.ass
+            self.assertEqual(res["healed_episodes"], [4])
+            self.assertEqual(res["healed_strms"], 1)
+            self.assertEqual(res["healed_subtitles"], 1)
+            self.assertEqual(existing_strm.read_text(encoding="utf-8"), "KEEP_EXISTING\n")
+
+            e04_strm = existing_dir / "【我推的孩子】 (2023) - S02E04 - [DBD-Raws][Oshi no Ko S2][04].strm"
+            e04_sub = existing_dir / "【我推的孩子】 (2023) - S02E04 - [DBD-Raws][Oshi no Ko S2][04].chi.default.ass"
+            self.assertTrue(e04_strm.exists())
+            self.assertIn("pickcode=pc_ep04", e04_strm.read_text(encoding="utf-8"))
+            self.assertTrue(e04_sub.exists())
+            self.assertEqual(len(requested_sub_urls), 1)
+            self.assertIn("pickcode=pc_sub_sc", requested_sub_urls[0])
+
 
 if __name__ == "__main__":
     unittest.main()
