@@ -2136,6 +2136,19 @@ class DeadHashPrefilterAndLlmFallbackTest(unittest.TestCase):
             self.assertIn("租借女友", ctx)
             self.assertIn("尚未轮到", ctx)
 
+            # 有未补过的 queued 积压番 -> 积压高速档 (8部, 1800s)
+            self.assertEqual(svc._next_missing_hunt_plan(), (8, 1800))
+            # 全部缺集番均已至少扫过一轮 -> 自动降频至常态档 (6部, 7200s)
+            svc.store.set_kv(
+                "missing_hunt_history",
+                {
+                    "我心里危险的东西|2": {"at": "12-03 00:45", "ts": 100.0},
+                    "租借女友|1": {"at": "12-03 00:45", "ts": 100.0},
+                },
+            )
+            svc._funnel_cache = (0.0, [])
+            self.assertEqual(svc._next_missing_hunt_plan(), (6, 7200))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1008,17 +1008,28 @@ class AnimeService:
             if self.cancel.wait(self.cfg.heal_poll_seconds):
                 break
 
+    def _next_missing_hunt_plan(self) -> tuple[int, int]:
+        """自适应缺集轮转节奏：有未补过的积压番时 8 部/30 分钟，全部扫过一轮后自动降频为 6 部/2 小时。"""
+        try:
+            funnel = self.build_subscription_funnel()
+            has_backlog = any(r.get("hunt_status") == "queued" for r in funnel)
+        except Exception:
+            has_backlog = False
+        return (8, 1800) if has_backlog else (6, 7200)
+
     def _missing_hunter_loop(self) -> None:
-        """后台全自动 Round-Robin 缺集轮转巡检：每 2 小时自动补一批（6 部），保证所有缺集番 100% 轮到。"""
-        if self.cancel.wait(300):
+        """后台全自动自适应 Round-Robin 缺集轮转巡检：积压期 30 分钟/8 部，常态 2 小时/6 部。"""
+        if self.cancel.wait(120):
             return
         while not self.cancel.is_set():
+            batch_size, sleep_s = self._next_missing_hunt_plan()
             if not self.cfg.dry_run and time.monotonic() >= self._turbo_until:
                 try:
-                    self.execute_fill_missing(max_shows=6, trigger="auto_missing")
+                    self.execute_fill_missing(max_shows=batch_size, trigger="auto_missing")
                 except Exception as exc:
                     log.warning("后台自动缺集轮转异常：%s", exc)
-            if self.cancel.wait(7200):
+                _, sleep_s = self._next_missing_hunt_plan()
+            if self.cancel.wait(sleep_s):
                 break
 
     def offline_quota_cached(self, ttl_seconds: float = 300.0) -> dict:
