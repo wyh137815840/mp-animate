@@ -275,6 +275,8 @@ th { color: var(--muted); font-weight: 600; font-size: 12px; }
 const DAYS = [
   {id: 'all', label: '全部'},
   {id: 'missing', label: '缺集'},
+  {id: 'attention', label: '⚠️ 需关注'},
+  {id: 'queued', label: '⏳ 待轮到'},
   {id: '0', label: '周一'},
   {id: '1', label: '周二'},
   {id: '2', label: '周三'},
@@ -416,6 +418,10 @@ function renderShows() {
   if (kw) rows = rows.filter(r => String(r.show || '').toLowerCase().includes(kw));
   if (activeDay === 'missing') {
     rows = rows.filter(r => (r.missing_episodes || []).length > 0);
+  } else if (activeDay === 'attention') {
+    rows = rows.filter(r => r.hunt_status === 'attention');
+  } else if (activeDay === 'queued') {
+    rows = rows.filter(r => r.hunt_status === 'queued');
   } else if (activeDay !== 'all') {
     const wd = Number(activeDay);
     rows = rows.filter(r => r.weekday === wd);
@@ -436,6 +442,18 @@ function renderShows() {
     const missText = miss.length
       ? `缺集：${miss.slice(0, 8).map(e => 'E' + String(e).padStart(2,'0')).join(', ')}${miss.length > 8 ? '...' : ''}`
       : `<span style="color:#34d399">已播集齐（本地 ${owned} 集 · 外挂字幕 ${r.sub_count || 0}）</span>`;
+    let diagBadge = '';
+    if (miss.length) {
+      const hs = r.hunt_status || 'queued';
+      const hn = esc(r.hunt_note || '');
+      if (hs === 'active') {
+        diagBadge = `<div style="font-size:11px; color:#60a5fa; margin-top:2px;">🔵 ${hn || '队列下载/整理中'}</div>`;
+      } else if (hs === 'attention') {
+        diagBadge = `<div style="font-size:11px; color:#fb923c; margin-top:2px;">⚠️ ${hn || '已补缺但无源/受阻'}</div>`;
+      } else {
+        diagBadge = `<div style="font-size:11px; color:#94a3b8; margin-top:2px;">⏳ ${hn || '尚未轮到（未跑过定向补缺）'}</div>`;
+      }
+    }
     const showArg = JSON.stringify(r.show);
     const progLabel = (r.aired_total && total > r.aired_total)
       ? `已入库 ${owned} / 已播 ${r.aired_total} 集（共 ${total}）`
@@ -450,7 +468,7 @@ function renderShows() {
         <span>${r.air_date ? '放送 ' + esc(r.air_date) : ''}</span>
       </div>
       <div class="progress-track"><div class="progress-fill" style="width:${pct}%"></div></div>
-      <div class="miss-row">${missText}</div>
+      <div class="miss-row">${missText}${diagBadge}</div>
       <div class="show-btns">
         ${miss.length ? `<button class="sm primary" onclick='fillMissingShow(${showArg}, ${r.season || 1})'>🎯 精准补缺</button>` : `<button class="sm" onclick='grabShow(${showArg}, ${r.season || 1}, false)'>🔍 搜番</button>`}
         <button class="sm" onclick='subShow(${showArg})'>💬 重配中字</button>

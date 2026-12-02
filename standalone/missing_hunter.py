@@ -679,6 +679,41 @@ def run_missing_hunter(
         except Exception:
             pass
 
+    # 持久化每部剧的最近补缺诊断摘要，供驾驶舱区分「待轮到」与「无源/受阻需关注」
+    try:
+        hist = service.store.get_kv("missing_hunt_history")
+        if not isinstance(hist, dict):
+            hist = {}
+        sub_by_key: dict[tuple[str, int], int] = {}
+        for row in submitted:
+            k = (str(row.get("show") or ""), int(row.get("season") or 1))
+            sub_by_key[k] = sub_by_key.get(k, 0) + 1
+        reasons_by_show: dict[str, list[str]] = {}
+        for n in notes:
+            sh = str(n.get("show") or "")
+            rs = str(n.get("reason") or "").strip()
+            if sh and rs:
+                bucket = reasons_by_show.setdefault(sh, [])
+                if rs not in bucket:
+                    bucket.append(rs)
+        stamp = moment.strftime("%m-%d %H:%M")
+        for entry in per_show_log:
+            sh = str(entry.get("show") or "")
+            sn = int(entry.get("season") or 1)
+            if not sh:
+                continue
+            hist[f"{sh}|{sn}"] = {
+                "at": stamp,
+                "torrents_found": int(entry.get("torrents_found") or 0),
+                "picks_selected": int(entry.get("picks_selected") or 0),
+                "submitted": int(sub_by_key.get((sh, sn), 0)),
+                "healed_strms": int(entry.get("healed_strms") or 0),
+                "reasons": reasons_by_show.get(sh, [])[:2],
+            }
+        service.store.set_kv("missing_hunt_history", hist)
+    except Exception:
+        pass
+
     service._funnel_cache = (0.0, [])
     return {
         "ok": True,

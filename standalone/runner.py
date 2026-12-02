@@ -1141,6 +1141,22 @@ class AnimeService:
             if nm and tot > 0:
                 raw_totals[(nm.lower(), sn)] = tot
 
+        hunt_history = self.store.get_kv("missing_hunt_history")
+        if not isinstance(hunt_history, dict):
+            hunt_history = {}
+        active_by_show: dict[tuple[str, int], int] = {}
+        dead_by_show: dict[tuple[str, int], int] = {}
+        for t in self.store.load_tasks(active_only=False):
+            t_show = str(t.get("show") or "")
+            t_season = int(t.get("season") or 1)
+            t_st = str(t.get("status") or "")
+            if not t_show:
+                continue
+            if t_st in {"pending", "submitted", "downloading"}:
+                active_by_show[(t_show, t_season)] = active_by_show.get((t_show, t_season), 0) + 1
+            elif t_st == "dead_seed":
+                dead_by_show[(t_show, t_season)] = dead_by_show.get((t_show, t_season), 0) + 1
+
         out: list[dict] = []
         for s in shows:
             s_no = int(s.season or 1)
@@ -1212,6 +1228,38 @@ class AnimeService:
                 upper = cap_val or (max(owned_eps) if owned_eps else 0)
             missing = [ep for ep in range(1, int(upper) + 1) if ep not in owned_eps] if upper > 0 else []
 
+            active_cnt = active_by_show.get((s.keyword, s_no), 0)
+            dead_cnt = dead_by_show.get((s.keyword, s_no), 0)
+            hrec = hunt_history.get(f"{s.keyword}|{s_no}") if isinstance(hunt_history, dict) else None
+            if not missing:
+                hunt_status = "complete"
+                hunt_note = ""
+            elif active_cnt > 0:
+                hunt_status = "active"
+                hunt_note = f"队列下载/整理中（{active_cnt} 条）"
+            elif dead_cnt > 0:
+                hunt_status = "attention"
+                hunt_note = f"存在 {dead_cnt} 条 0% 死种待换源"
+            elif isinstance(hrec, dict):
+                at_s = str(hrec.get("at") or "")
+                found_n = int(hrec.get("torrents_found") or 0)
+                picks_n = int(hrec.get("picks_selected") or 0)
+                sub_n = int(hrec.get("submitted") or 0)
+                heal_n = int(hrec.get("healed_strms") or 0)
+                reasons = [str(x) for x in (hrec.get("reasons") or []) if x]
+                hunt_status = "attention"
+                if reasons:
+                    hunt_note = f"{at_s} 已补但受阻：{'、'.join(reasons)}"
+                elif found_n == 0:
+                    hunt_note = f"{at_s} 5源搜到 0 条（可能片名/别名未命中）"
+                elif picks_n == 0:
+                    hunt_note = f"{at_s} 5源搜到 {found_n} 条但无有效匹配"
+                else:
+                    hunt_note = f"{at_s} 已补缺（新提交 {sub_n} / 云端自愈 {heal_n}），仍有残余缺集"
+            else:
+                hunt_status = "queued"
+                hunt_note = "尚未轮到（未跑过定向补缺）"
+
             out.append(
                 {
                     "show": s.keyword,
@@ -1224,10 +1272,13 @@ class AnimeService:
                     "sub_count": sub_cnt,
                     "weekday": weekday,
                     "air_date": air_date_str,
+                    "hunt_status": hunt_status,
+                    "hunt_note": hunt_note,
                 }
             )
 
-        out.sort(key=lambda r: (0 if r["missing_episodes"] else 1, r["weekday"] if r["weekday"] is not None else 9, r["show"]))
+        status_rank = {"attention": 0, "active": 1, "queued": 2, "complete": 3}
+        out.sort(key=lambda r: (status_rank.get(r["hunt_status"], 2), r["weekday"] if r["weekday"] is not None else 9, r["show"]))
         self._funnel_cache = (now, out)
         return out
 

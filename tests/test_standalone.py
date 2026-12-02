@@ -2048,6 +2048,62 @@ class DeadHashPrefilterAndLlmFallbackTest(unittest.TestCase):
             )
             self.assertEqual(svc.status_snapshot()["progress"], before)
 
+    def test_funnel_four_state_diagnosis_and_ui_filter(self):
+        """漏斗准确区分 complete / active / queued / attention 四态，且 UI 包含需关注与待轮到筛选标签。"""
+        from anime115.anime_names import Show
+        from standalone.runner import AnimeService
+        from standalone.ui import render_cockpit_html
+
+        with tempfile.TemporaryDirectory() as tmp:
+            strm_root = Path(tmp) / "media"
+            # ShowA S01 已有 2/2 -> complete
+            d_a = strm_root / "番A" / "Season 01"
+            d_a.mkdir(parents=True, exist_ok=True)
+            (d_a / "番A - S01E01.strm").write_text("http://x\n", encoding="utf-8")
+            (d_a / "番A - S01E02.strm").write_text("http://x\n", encoding="utf-8")
+
+            cfg = ServiceConfig.load(env={"ANIME115_DATA_DIR": tmp, "STRM_ROOT": str(strm_root)})
+            svc = AnimeService(cfg)
+            svc.store.save_tasks(
+                [
+                    {"infohash": "a" * 40, "show": "番B", "season": 1, "episode": 1, "status": "submitted", "title": "t"},
+                ]
+            )
+            svc.store.set_kv(
+                "missing_hunt_history",
+                {
+                    "番C|1": {
+                        "at": "12-02 23:50",
+                        "torrents_found": 0,
+                        "picks_selected": 0,
+                        "submitted": 0,
+                        "healed_strms": 0,
+                        "reasons": [],
+                    }
+                },
+            )
+            shows = [
+                Show(keyword="番A", season=1),
+                Show(keyword="番B", season=1),
+                Show(keyword="番C", season=1),
+                Show(keyword="番D", season=1),
+            ]
+            caps = {("番A", 1): 2, ("番B", 1): 2, ("番C", 1): 2, ("番D", 1): 2}
+            svc.watcher.load_all = lambda *_a, **_kw: (shows, [], caps, [])
+
+            funnel = svc.build_subscription_funnel(ttl_seconds=0.0)
+            by_show = {r["show"]: r for r in funnel}
+            self.assertEqual(by_show["番A"]["hunt_status"], "complete")
+            self.assertEqual(by_show["番B"]["hunt_status"], "active")
+            self.assertEqual(by_show["番C"]["hunt_status"], "attention")
+            self.assertIn("5源搜到 0 条", by_show["番C"]["hunt_note"])
+            self.assertEqual(by_show["番D"]["hunt_status"], "queued")
+            self.assertIn("尚未轮到", by_show["番D"]["hunt_note"])
+
+            html = render_cockpit_html()
+            self.assertIn("⚠️ 需关注", html)
+            self.assertIn("⏳ 待轮到", html)
+
 
 if __name__ == "__main__":
     unittest.main()
