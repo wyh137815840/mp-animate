@@ -1289,6 +1289,64 @@ class WatchStewardAndAssistantTest(unittest.TestCase):
             finally:
                 svc.stop()
 
+    def test_auto_healer_noop_silent_and_cockpit_ui_contract(self):
+        from standalone.runner import AnimeService
+        from standalone.ui import render_cockpit_html
+
+        class EmptyOfflineSession:
+            cancel = None
+
+            def close(self):
+                pass
+
+            def list_offline(self, page=1):
+                return {"data": {"page": 1, "page_count": 1, "count": 0, "tasks": []}}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = ServiceConfig.load(env={"ANIME115_DATA_DIR": tmp, "ANIME115_DB_PATH": str(Path(tmp) / "contract.db")})
+            svc = AnimeService(cfg)
+            try:
+                svc._session = lambda: EmptyOfflineSession()
+                # 仅存在已落地但整理跳过的老任务时，不应触发死种翻页巡检
+                svc.store.save_tasks([
+                    {"infohash": "d" * 40, "show": "旧番", "season": 1, "episode": 1, "status": "submitted", "organize_reason": "uncertain"}
+                ])
+                self.assertFalse(svc._has_heal_candidates())
+
+                # 存在仍在等待 115 下载的任务时，应允许死种巡检
+                svc.store.save_tasks([
+                    {"infohash": "e" * 40, "show": "新番", "season": 1, "episode": 2, "status": "submitted", "organize_reason": "115 离线未完成"}
+                ])
+                self.assertTrue(svc._has_heal_candidates())
+
+                # auto_healer 空巡检不写入 runs 历史表；手动触发仍记录
+                r_auto = svc.execute_heal(trigger="auto_healer", regrab=False)
+                self.assertTrue(r_auto["ok"])
+                self.assertEqual(svc.store.recent_runs(10), [])
+                r_man = svc.execute_heal(trigger="manual", regrab=False)
+                self.assertTrue(r_man["ok"])
+                self.assertEqual(len(svc.store.recent_runs(10)), 1)
+
+                # 前后端字段契约校验：UI 必须读取真实熔断字段 cooling_seconds，且 cockpit_snapshot 包含全部渲染主键
+                svc.sources.breaker.record_failure("dmhy", "429")
+                svc.sources.breaker.record_failure("dmhy", "429")
+                snap = svc.cockpit_snapshot(include_shows=True)
+                for key in (
+                    "offline_quota", "task_counts", "pending_tasks", "due_tasks",
+                    "sources", "active_sessions", "watch_events", "intro_skip_count",
+                    "subscriptions", "queue_tasks", "dead_seed_tasks", "recent_runs",
+                ):
+                    self.assertIn(key, snap)
+                self.assertIn("cooling_seconds", snap["sources"]["dmhy"])
+                self.assertGreater(snap["sources"]["dmhy"]["cooling_seconds"], 0)
+
+                html = render_cockpit_html()
+                self.assertIn("cooling_seconds", html)
+                self.assertNotIn("cooldown_remaining_s", html)
+                self.assertNotIn("info.available", html)
+            finally:
+                svc.stop()
+
 
 if __name__ == "__main__":
     unittest.main()

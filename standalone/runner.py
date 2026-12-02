@@ -243,9 +243,9 @@ class AnimeService:
             payload["finished_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
             payload["elapsed_s"] = round(time.time() - started_wall, 2)
             self._report({"job": kind, "phase": "done" if payload.get("ok") else "failed", "dry_run": bool(payload.get("dry_run", self.cfg.dry_run))})
-            # 放送抢更每 15 分钟轮询一次，若本轮无报错且未提交新种，不挤占 runs 历史表与 last-run.json
-            if payload.get("trigger") == "airing_turbo" and payload.get("ok") and not (payload.get("submitted") or []):
-                log.info("任务 [%s/airing_turbo] 完成（耗时 %.1fs，暂无新出种）", kind, payload["elapsed_s"])
+            # 后台周期性空轮询（如 airing_turbo / auto_healer）无报错且无实际产出时，不挤占 runs 历史表与 last-run.json
+            if _is_silent_noop_run(payload):
+                log.info("任务 [%s/%s] 完成（耗时 %.1fs，无新产出）", kind, payload.get("trigger"), payload["elapsed_s"])
                 return payload
             summary = self.store.record_run(payload)
             summary["elapsed_s"] = payload["elapsed_s"]
@@ -895,6 +895,14 @@ class AnimeService:
             if self.cancel.wait(self.cfg.watch_poll_seconds):
                 break
 
+    def _has_heal_candidates(self) -> bool:
+        """仅当队列中存在仍在等待 115 离线下载（或尚未整理检查）的任务时，才触发死种巡检翻页。"""
+        for t in self.store.load_tasks(active_only=True):
+            reason = str(t.get("organize_reason") or "").strip()
+            if not reason or reason in {"115 离线未完成", "115 离线失败", "还没有文件"}:
+                return True
+        return False
+
     def _dead_healer_loop(self) -> None:
         if self.cancel.wait(180):
             return
@@ -902,7 +910,7 @@ class AnimeService:
             if (
                 self.cfg.auto_heal_enabled
                 and time.monotonic() >= self._turbo_until
-                and self.store.pending_task_count() > 0
+                and self._has_heal_candidates()
             ):
                 try:
                     self.execute_heal(trigger="auto_healer")
@@ -1147,6 +1155,18 @@ class AnimeService:
             "last_run": last_run,
             "recent_runs": self.store.recent_runs(10),
         }
+
+
+def _is_silent_noop_run(payload: dict) -> bool:
+    """判断是否为可静默跳过的后台周期空轮询（无报错且无业务产出时不挤占 runs 历史表）。"""
+    if not isinstance(payload, dict) or not payload.get("ok"):
+        return False
+    trig = str(payload.get("trigger") or "")
+    if trig == "airing_turbo":
+        return not (payload.get("submitted") or [])
+    if trig == "auto_healer":
+        return int(payload.get("healed_count") or 0) == 0
+    return False
 
 
 def _cron_field_matches(expr: str, value: int) -> bool:

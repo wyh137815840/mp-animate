@@ -373,12 +373,14 @@ function renderTop(d) {
 
   const sBar = document.getElementById('sourcesBar');
   const srcs = d.sources || {};
-  sBar.innerHTML = Object.keys(srcs).map(name => {
+  const srcNames = Object.keys(srcs);
+  sBar.innerHTML = srcNames.length ? srcNames.map(name => {
     const info = srcs[name] || {};
-    const ok = info.available !== false;
-    const cd = info.cooldown_remaining_s ? ` (${info.cooldown_remaining_s}s)` : '';
-    return `<span class="src-dot"><span class="dot ${ok ? '' : 'off'}"></span>${esc(name)}${esc(cd)}</span>`;
-  }).join('');
+    const cooling = Number(info.cooling_seconds || 0);
+    const ok = cooling <= 0;
+    const cd = cooling > 0 ? ` (${cooling}s)` : '';
+    return `<span class="src-dot" title="成功 ${info.ok ?? 0} · 连续失败 ${info.errors ?? 0}"><span class="dot ${ok ? '' : 'off'}"></span>${esc(name)}${esc(cd)}</span>`;
+  }).join('') : '<span class="mono">待首次检索后显示</span>';
 }
 
 function renderWatch(d) {
