@@ -1140,9 +1140,9 @@ class AnimeService:
 
             cap_val = caps.get((s.keyword, s_no)) or raw_totals.get((s.keyword.lower(), s_no)) or sb_total or 0
             if sb is not None:
-                upper = sb_aired
+                upper = min(sb_aired, cap_val) if cap_val > 0 else sb_aired
             elif aired_ep_hint > 0:
-                upper = aired_ep_hint
+                upper = min(aired_ep_hint, cap_val) if cap_val > 0 else aired_ep_hint
             elif future_only_hint:
                 upper = max(owned_eps) if owned_eps else 0
             else:

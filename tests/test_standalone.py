@@ -1437,10 +1437,13 @@ class MissingEpisodeHunterTest(unittest.TestCase):
         show = Show(keyword="葬送的芙莉莲", aliases=["Sousou no Frieren"], season=1)
         opts = SearchOptions(resolution="1080", require_sub=True, allow_batch=True, lookback_hours=100000)
 
-        # E15 有中字源，E16 只有生肉 BDRip (RAW) -> Track 1 命中中字 E15，Track 2 降级放行生肉 E16
-        t_sub15 = Torrent("[LoliHouse] 葬送的芙莉莲 / Sousou no Frieren - 15 [WebRip 1080p][简繁内封].mkv", "1" * 40, "magnet:?xt=urn:btih:" + "1" * 40, 500_000_000, now)
+        # E15 有中字源（含 naive 与 aware 混合发布时间，测试 merge_torrents 归一防 TypeError），E16 只有生肉 BDRip (RAW)
+        naive_dt = datetime(2026, 11, 1, 12, 0, 0)
+        t_sub15_a = Torrent("[LoliHouse] 葬送的芙莉莲 / Sousou no Frieren - 15 [WebRip 1080p][简繁内封].mkv", "1" * 40, "magnet:?xt=urn:btih:" + "1" * 40, 500_000_000, now)
+        t_sub15_b = Torrent("[ANi] 葬送的芙莉莲 / Sousou no Frieren - 15 [1080P][Baha][CHS].mp4", "3" * 40, "magnet:?xt=urn:btih:" + "3" * 40, 480_000_000, naive_dt)
         t_raw16 = Torrent("[Snow-Raws] Sousou no Frieren [16][Ma10p_1080p][BDRip][RAW].mkv", "2" * 40, "magnet:?xt=urn:btih:" + "2" * 40, 800_000_000, now)
-        picks, fb_cnt = select_missing_picks(show, [t_sub15, t_raw16], [15, 16], opts, now, allow_raw_fallback=True)
+        merged = merge_torrents([[t_sub15_a], [t_sub15_b, t_raw16]])
+        picks, fb_cnt = select_missing_picks(show, merged, [15, 16], opts, now, allow_raw_fallback=True)
         self.assertEqual(len(picks), 2)
         self.assertEqual(fb_cnt, 1)
         self.assertEqual({p.episode for p in picks}, {15, 16})

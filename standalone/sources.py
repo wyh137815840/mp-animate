@@ -146,8 +146,16 @@ def parse_nyaa_rss(xml_bytes: bytes | str) -> list[Torrent]:
     return found
 
 
+def _ensure_utc(dt: datetime | None) -> datetime | None:
+    if dt is None:
+        return None
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
 def merge_torrents(batches: list[list[Torrent]]) -> list[Torrent]:
-    """按 infohash 去重合并多源结果；若某源缺 size/published 则用其他源补齐。"""
+    """按 infohash 去重合并多源结果；统一 published 为 UTC aware 时间防多源比较报错，缺 size/published 自动补齐。"""
     by_hash: dict[str, Torrent] = {}
     order: list[str] = []
     for batch in batches:
@@ -155,6 +163,7 @@ def merge_torrents(batches: list[list[Torrent]]) -> list[Torrent]:
             ih = (item.infohash or "").lower()
             if not ih:
                 continue
+            pub = _ensure_utc(item.published)
             existing = by_hash.get(ih)
             if existing is None:
                 by_hash[ih] = Torrent(
@@ -162,14 +171,14 @@ def merge_torrents(batches: list[list[Torrent]]) -> list[Torrent]:
                     infohash=ih,
                     magnet=item.magnet,
                     size=item.size,
-                    published=item.published,
+                    published=pub,
                 )
                 order.append(ih)
             else:
                 if not existing.size and item.size:
                     existing.size = item.size
-                if existing.published is None and item.published is not None:
-                    existing.published = item.published
+                if existing.published is None and pub is not None:
+                    existing.published = pub
     return [by_hash[ih] for ih in order]
 
 
