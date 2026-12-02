@@ -283,8 +283,25 @@ def parse_episode(title: str) -> tuple[int, int] | None:
     return season, episode
 
 
+def _is_spaced_season_dash_ep(text: str, matched: re.Match) -> bool:
+    """区分「番名 3 - 12」（季号 - 集号单集）与真实集数范围（01-12、05 - 06、[3-12]、3~12）。"""
+    raw_first, raw_second = matched.group(1), matched.group(2)
+    # 季号通常是无前导零的单数字（2~9），集号通常为两位或以上（如 05、12、13）
+    if len(raw_first) != 1 or int(raw_first) < 2 or len(raw_second) < 2:
+        return False
+    # 中间必须是带空格的「 - 」（紧凑的 3-12 或波浪号 3~12 仍是范围）
+    sep = text[matched.end(1):matched.start(2)]
+    if not re.fullmatch(r"\s+[-–]\s+", sep):
+        return False
+    # 括号内（[3 - 12]）或带 EP/第/Vol 前缀的仍是范围
+    prefix = text[:matched.start(1)]
+    if re.search(r"[\[【(（]\s*$", prefix) or _EPISODE_RANGE_MARKER.search(prefix):
+        return False
+    return True
+
+
 def _has_episode_range(text: str) -> bool:
-    """01-12、03~04 这类整包范围。S2 - 05、Season 2 - 05 里的季号不算范围。"""
+    """01-12、03~04 这类整包范围。S2 - 05、Season 2 - 05、番名 3 - 12 里的季号不算范围。"""
     for matched in _EPISODE_RANGE.finditer(text):
         prefix = text[:matched.start(1)]
         if _SEASON_RANGE_PREFIX.search(prefix):
@@ -292,6 +309,8 @@ def _has_episode_range(text: str) -> bool:
         # Show001 - 02、x264-10 这类数字属于剧名/编码，不是集数范围；
         # EP01-12 这种明确带集数前缀的写法仍按范围处理。
         if prefix and prefix[-1].isalpha() and not _EPISODE_RANGE_MARKER.search(prefix):
+            continue
+        if _is_spaced_season_dash_ep(text, matched):
             continue
         first, second = int(matched.group(1)), int(matched.group(2))
         # 集数从 1 开始，且范围必须升序；86 - 01 是单集标题。
@@ -354,6 +373,8 @@ def parse_episode_range(title: str) -> tuple[int, int] | None:
         if _SEASON_RANGE_PREFIX.search(prefix):
             continue
         if prefix and prefix[-1].isalpha() and not _EPISODE_RANGE_MARKER.search(prefix):
+            continue
+        if _is_spaced_season_dash_ep(text, matched):
             continue
         first, second = int(matched.group(1)), int(matched.group(2))
         if 0 < first < second <= 999:

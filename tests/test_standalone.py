@@ -1460,5 +1460,130 @@ class MissingEpisodeHunterTest(unittest.TestCase):
         self.assertEqual(seen["hashes"][old_ih]["status"], "missing_retry")
 
 
+class FourDimAdmissionGateTest(unittest.TestCase):
+    """四维正片准入门槛策略：语义黑名单、外语字幕拦截、季-集防误拆、15MB 物理底线。"""
+
+    def test_valid_small_episode_and_season_dash_episodes_pass(self):
+        from anime115.anime_dmhy import SearchOptions, Torrent, _size_gate, score_torrent, select_one
+        from anime115.anime_names import Show, parse_episode, parse_episode_range
+
+        now = datetime.now(timezone.utc)
+        opts = SearchOptions(resolution="1080", require_sub=True, allow_batch=True, lookback_hours=100000)
+        self.assertEqual(opts.min_episode_mb, 15)
+
+        # 116MB 的《女友的朋友》E09 【今晚月色真美】简日内嵌 正常通过
+        gf_show = Show(keyword="女友的朋友", season=1)
+        gf_ep9 = Torrent(
+            "【今晚月色真美】[女友的朋友][09][无修正][1080P][简日内嵌][MP4]",
+            "a" * 40,
+            "magnet:?xt=urn:btih:" + "a" * 40,
+            116 * 1024 * 1024,
+            now,
+        )
+        score, reason = score_torrent(gf_show, gf_ep9, opts, now)
+        self.assertIsNotNone(score, reason)
+        picks, _notes = select_one(gf_show, [gf_ep9], opts, now)
+        self.assertEqual(len(picks), 1)
+        self.assertEqual(picks[0].episode, 9)
+
+        # 444MB 的「碧藍之海 3 - 12」、579MB 的「為美好的世界獻上祝福！3 - 13」不再被误当整包拆算
+        grand_blue = "[ANi] 碧藍之海 3 - 12 [1080P][Baha][WEB-DL][AAC AVC][CHT].mp4"
+        konosuba = "[LoliHouse] 為美好的世界獻上祝福！3 - 13 [WebRip 1080p HEVC-10bit AAC][简繁内封字幕].mkv"
+        self.assertIsNotNone(parse_episode(grand_blue))
+        self.assertIsNone(parse_episode_range(grand_blue))
+        self.assertIsNotNone(parse_episode(konosuba))
+        self.assertIsNone(parse_episode_range(konosuba))
+
+        strict_opts = SearchOptions(min_episode_mb=150, max_episode_gb=8, max_pack_gb=120)
+        self.assertEqual(_size_gate(grand_blue, 444 * 1024 * 1024, strict_opts), "")
+        self.assertEqual(_size_gate(konosuba, 579 * 1024 * 1024, strict_opts), "")
+
+        # 真实集数范围仍按整包识别
+        self.assertEqual(parse_episode_range("[字幕组] 碧藍之海 [01-12][1080p]"), (1, 12))
+        self.assertEqual(parse_episode_range("Show 05 - 06 [1080p]"), (5, 6))
+
+    def test_semantic_foreign_and_tiny_shell_rejections(self):
+        from anime115.anime_dmhy import SearchOptions, Torrent, score_torrent
+        from anime115.anime_names import Show
+
+        now = datetime.now(timezone.utc)
+        show = Show(keyword="女友的朋友", aliases=["Kanojo no Tomodachi"], season=1)
+        opts = SearchOptions(resolution="1080", require_sub=True, allow_batch=True, lookback_hours=100000)
+
+        cases = [
+            # 音乐 / OST / Hi-Res / Single
+            ("[EAC] 女友的朋友 EDテーマ「恋の記憶」[320K][MP3]", 51 * 1024 * 1024, "非正片/广告"),
+            ("女友的朋友 OST原声集 [FLAC]", 142 * 1024 * 1024, "非正片/广告"),
+            ("女友的朋友 主題歌 [Hi-Res][96kHz/24bit][FLAC]", 93 * 1024 * 1024, "非正片/广告"),
+            ("女友的朋友 OP Single [FLAC]", 120 * 1024 * 1024, "非正片/广告"),
+            # 非正片视频 / 图文 / 纯字幕
+            ("[组] 女友的朋友 PV2 预告 [1080p]", 45 * 1024 * 1024, "非正片/广告"),
+            ("[组] 女友的朋友 NCOP [1080p]", 60 * 1024 * 1024, "非正片/广告"),
+            ("[组] 女友的朋友 - 01 纯字幕 外挂字幕包", 20 * 1024 * 1024, "非正片/广告"),
+            # 广告 / 垃圾
+            ("女友的朋友 - 09 澳门威尼斯人博彩招代理 [1080p]", 200 * 1024 * 1024, "非正片/广告"),
+            ("女友的朋友 - 09 破解版.exe", 50 * 1024 * 1024, "非正片/广告"),
+            # 外语字幕组
+            ("[FênixFansub] Kanojo no Tomodachi - 09 [1080p][PT-BR].mkv", 260 * 1024 * 1024, "外语字幕"),
+            ("[Team] Kanojo no Tomodachi - 09 [1080p][VOSTFR].mkv", 260 * 1024 * 1024, "外语字幕"),
+            # 10MB 空壳假文件
+            ("【今晚月色真美】[女友的朋友][09][1080P][简日内嵌][MP4]", 10 * 1024 * 1024, "体积过小"),
+        ]
+        for idx, (title, size, expected_reason) in enumerate(cases):
+            t = Torrent(title, f"{idx:040x}", f"magnet:?xt=urn:btih:{idx:040x}", size, now)
+            score, reason = score_torrent(show, t, opts, now)
+            self.assertIsNone(score, f"应被拦截但放行了: {title}")
+            self.assertEqual(reason, expected_reason, f"拦截原因不符: {title}")
+
+        # raw fallback (require_sub=False) 仍应拦截外语字幕与音乐 OST
+        raw_opts = SearchOptions(resolution="1080", require_sub=False, allow_batch=True, lookback_hours=100000)
+        ptbr = Torrent("[FênixFansub] Kanojo no Tomodachi - 09 [1080p][PT-BR].mkv", "b" * 40, "magnet:?xt=urn:btih:" + "b" * 40, 260 * 1024 * 1024, now)
+        self.assertEqual(score_torrent(show, ptbr, raw_opts, now), (None, "外语字幕"))
+
+    def test_no_false_positives_on_sp_pack_lpcm_flac_or_album_show(self):
+        from anime115.anime_dmhy import SearchOptions, Torrent, score_torrent
+        from anime115.anime_names import Show
+
+        now = datetime.now(timezone.utc)
+        opts = SearchOptions(resolution="1080", require_sub=True, allow_batch=True, lookback_hours=100000)
+
+        # 含 SP 的正常整包 + FLAC 音轨 + LPCM 不被误杀
+        show = Show(keyword="葬送的芙莉莲", season=1)
+        sp_pack = Torrent(
+            "[VCB-Studio] 葬送的芙莉莲 [01-12+SP][Ma10p_1080p][x265_flac][LPCM][简繁内封]",
+            "c" * 40,
+            "magnet:?xt=urn:btih:" + "c" * 40,
+            18 * 1024 ** 3,
+            now,
+        )
+        score, reason = score_torrent(show, sp_pack, opts, now)
+        self.assertIsNotNone(score, reason)
+
+        # 含 Album 番名（无音乐上下文）不被误杀
+        wa = Show(keyword="White Album 2", season=1)
+        wa_ep = Torrent(
+            "[LoliHouse] White Album 2 - 05 [WebRip 1080p HEVC-10bit][简繁内封].mkv",
+            "d" * 40,
+            "magnet:?xt=urn:btih:" + "d" * 40,
+            350 * 1024 * 1024,
+            now,
+        )
+        score, reason = score_torrent(wa, wa_ep, opts, now)
+        self.assertIsNotNone(score, reason)
+
+    def test_service_config_min_episode_mb_default_and_explicit(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_default = ServiceConfig.load(env={"ANIME115_DATA_DIR": tmp})
+            self.assertEqual(cfg_default.min_episode_mb, 15)
+
+            cfg_env = ServiceConfig.load(env={"ANIME115_DATA_DIR": tmp, "MIN_EPISODE_MB": "150"})
+            self.assertEqual(cfg_env.min_episode_mb, 150)
+
+            cfg_file = Path(tmp) / "config.json"
+            cfg_file.write_text(json.dumps({"min_episode_mb": 42}), encoding="utf-8")
+            cfg_loaded = ServiceConfig.load(env={"ANIME115_DATA_DIR": tmp}, config_file=cfg_file)
+            self.assertEqual(cfg_loaded.min_episode_mb, 42)
+
+
 if __name__ == "__main__":
     unittest.main()

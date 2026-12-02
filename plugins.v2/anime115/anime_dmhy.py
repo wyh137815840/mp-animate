@@ -32,6 +32,53 @@ _BATCH_KEYWORDS = re.compile(
 # 范围包：01-12、03~04。复用 anime_names 的范围正则，和 parse_episode 的判断保持一致。
 _BATCH = re.compile(rf"(?:{_BATCH_KEYWORDS.pattern})|(?:{_EPISODE_RANGE.pattern})", re.IGNORECASE)
 _RAW = re.compile(r"生肉|\bRAW\b", re.IGNORECASE)
+# 四维正片准入：语义黑名单（音乐/OST/单曲、非正片视频/图文/纯字幕、广告/垃圾）
+# 注意：保留含 SP 的正常整包（如 [01-12+SP]）；英文短词使用拉丁字母边界防误杀正常英文单词，同时兼容紧邻中文（如 OST原声集）。
+_NON_EPISODE_MEDIA = re.compile(
+    r"(?<![A-Za-z0-9])(?:320k(?:bps)?|96\s*kHz|24\s*bit)(?![A-Za-z0-9])"
+    r"|(?<![A-Za-z])(?:Hi-?Res|OST|Original\s+Soundtrack|Soundtrack|Drama\s*CD|Character\s*Song)(?![A-Za-z])"
+    r"|オリジナルサウンドトラック|主題歌|主题歌|OPテーマ|EDテーマ|OP\s*[&＆]\s*ED|期間生産限定盤|期间生产限定盘"
+    r"|\.(?:mp3|wav|m4a)(?![A-Za-z0-9])"
+    r"|(?<![A-Za-z0-9])(?:PV|CM|NCOP|NCED)\d*(?![A-Za-z])"
+    r"|(?<![A-Za-z0-9])MV(?![A-Za-z0-9])"
+    r"|(?<![A-Za-z])(?:Menu|Teaser|Trailer|Preview|Yokoku|Recap|Theme\s+Song|Music\s+Video"
+    r"|Creditless|Storyboard|Manga|Comic|Scans|Booklet|Artbook|Subtitles?\s+Only)(?![A-Za-z])"
+    r"|予告|预告|預告|先行|试看|試看|花絮|访谈|訪談|特番|总集篇|總集篇|分镜|分鏡|漫画|漫畫|画集|畫集"
+    r"|纯字幕|純字幕|仅字幕|僅字幕|外挂字幕包|外掛字幕包"
+    r"|澳门|澳門|威尼斯|太阳城|太陽城|葡京|博彩|棋牌|网赌|網賭|招代理|加微信|微信号|微信號|电报群|電報群|破解版"
+    r"|\.(?:exe|apk)(?![A-Za-z0-9])",
+    re.IGNORECASE,
+)
+_SINGLE_OR_ALBUM = re.compile(r"(?<![A-Za-z])(?:Single|Album)(?![A-Za-z])", re.IGNORECASE)
+_MUSIC_CONTEXT = re.compile(
+    r"(?<![A-Za-z0-9])(?:FLAC|MP3|WAV|M4A|AAC|ALAC|APE|CD|OP|ED|OST|Theme|Song|Music|Vocal|Disc|320k|Hi-?Res|24bit|96kHz|48kHz)(?![A-Za-z0-9])"
+    r"|主题|主題|插曲|片头|片尾|原声|原聲|限定盤|限定盘|通常盤|通常盘|初回|单曲|單曲|专辑|專輯",
+    re.IGNORECASE,
+)
+# 非中英日外语字幕标签黑名单（仅当标题无中文字幕标记时拦截，避免误杀真正含中字的多国语言字幕包）
+_FOREIGN_SUB_RE = re.compile(
+    r"(?<![A-Za-z0-9])(?:"
+    r"PT[-_ ]?BR|PT[-_ ]?PT|Portuguese"
+    r"|ESP|SPA|Espa[nñ]ol|Castellano|Latino"
+    r"|RUS|Russian|VOSTFR|French|German|Deutsch"
+    r"|ITA|Italian|Arabic|Indonesian|Vietnamese|Thai|Polish|Turkish"
+    r")(?![A-Za-z0-9])",
+    re.IGNORECASE,
+)
+_CN_SUB_RE = re.compile(
+    r"简体|简中|简日|简繁|繁體|繁体|繁中|繁日|中字|中文字幕|中文内封|中文內封"
+    r"|(?<![A-Za-z0-9])(?:CHS|CHT|BIG5|GB)(?![A-Za-z0-9])",
+    re.IGNORECASE,
+)
+
+
+def _is_non_episode_media(title: str) -> bool:
+    text = title or ""
+    if _NON_EPISODE_MEDIA.search(text):
+        return True
+    if _SINGLE_OR_ALBUM.search(text) and _MUSIC_CONTEXT.search(text):
+        return True
+    return False
 _RES_MARKS = (
     (2160, re.compile(r"(?<!\d)2160(?!\d)|(?<![a-z0-9])4k(?![a-z0-9])|\bUHD\b", re.IGNORECASE)),
     (1440, re.compile(r"(?<!\d)1440(?!\d)", re.IGNORECASE)),
@@ -76,7 +123,7 @@ class SearchOptions:
     require_sub: bool = True
     allow_batch: bool = False
     lookback_hours: int = 36
-    min_episode_mb: int = 80
+    min_episode_mb: int = 15
     max_episode_gb: int = 8
     max_pack_gb: int = 120
     fansub_prefer: list[str] = field(default_factory=list)
@@ -340,6 +387,10 @@ def score_torrent(
     title = torrent.title or ""
     if not title_matches(title, show):
         return None, "标题对不上"
+    if _is_non_episode_media(title):
+        return None, "非正片/广告"
+    if _FOREIGN_SUB_RE.search(title) and not _CN_SUB_RE.search(title):
+        return None, "外语字幕"
     if options.require_sub and _RAW.search(title):
         return None, "生肉"
     floor = _floor_height(options.resolution)
@@ -471,11 +522,13 @@ def _size_gate(title: str, size: int, options: SearchOptions) -> str:
 
     蓝光大包整体能有几十上百 G，按单集算才不会误判成体积过大。
     """
-    count = _pack_episode_count(title)
+    # 已明确识别为单集时，绝不走整包除法（防止「番名 3 - 12」等被拆算为多集整包）
+    is_single_episode = parse_episode(title) is not None
+    count = 0 if is_single_episode else _pack_episode_count(title)
     if count:
         per = size / count
         # 整包的下限放宽一半：包里每一集本来就比单集下载小一点
-        floor = max(options.min_episode_mb // 2, 20) * 1024 * 1024
+        floor = max(options.min_episode_mb // 2, min(options.min_episode_mb, 10)) * 1024 * 1024
         if per < floor:
             return "单集体积过小"
         if per > options.max_episode_gb * 1024 ** 3:
@@ -483,7 +536,7 @@ def _size_gate(title: str, size: int, options: SearchOptions) -> str:
         if options.max_pack_gb and size > options.max_pack_gb * 1024 ** 3:
             return "整包体积过大"
         return ""
-    if _is_whole_pack(title):
+    if not is_single_episode and _is_whole_pack(title):
         # 集数不明，只看整体上限；单集体积等拆包时再看
         if options.max_pack_gb and size > options.max_pack_gb * 1024 ** 3:
             return "整包体积过大"
@@ -491,7 +544,7 @@ def _size_gate(title: str, size: int, options: SearchOptions) -> str:
     if size < options.min_episode_mb * 1024 * 1024:
         return "体积过小"
     if size > options.max_episode_gb * 1024 ** 3:
-        if parse_episode(title) is not None:
+        if is_single_episode:
             # 明确写着是第几集：按单集上限
             return "体积过大"
         # 大到不可能是一集、又不像特别篇的，当成整季包收下：

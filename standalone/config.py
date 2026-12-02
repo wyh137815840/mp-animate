@@ -81,7 +81,7 @@ class ServiceConfig:
     subtitle_enabled: bool = True
     resolution: str = "1080"
     lookback_hours: int = 100000
-    min_episode_mb: int = 150
+    min_episode_mb: int = 15
     max_episode_gb: int = 20
     max_pack_gb: int = 400
     fansub_prefer: str = ""
@@ -180,7 +180,7 @@ class ServiceConfig:
             subtitle_enabled=_as_bool(pick("SUBTITLE_ENABLED", "subtitle", True), True),
             resolution=str(pick("RESOLUTION", "resolution", "1080")).strip() or "1080",
             lookback_hours=_as_int(pick("LOOKBACK_HOURS", "lookback_hours", 100000), 100000),
-            min_episode_mb=_as_int(pick("MIN_EPISODE_MB", "min_episode_mb", 150), 150),
+            min_episode_mb=_as_int(pick("MIN_EPISODE_MB", "min_episode_mb", 15), 15),
             max_episode_gb=_as_int(pick("MAX_EPISODE_GB", "max_episode_gb", 20), 20),
             max_pack_gb=_as_int(pick("MAX_PACK_GB", "max_pack_gb", 400), 400),
             fansub_prefer=str(pick("FANSUB_PREFER", "fansub_prefer", "")),
