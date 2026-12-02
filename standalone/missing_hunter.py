@@ -449,8 +449,18 @@ def run_missing_hunter(
             "per_show": [],
         }
 
-    # 优先补缺集最少的番（快速清零单集/双集缺口），再补大片缺口
-    targets.sort(key=lambda r: (len(r.get("missing_episodes") or []), str(r.get("show") or "")))
+    # Round-Robin 轮转排序：从未补过 / 最久未补的番优先，同龄再按缺集最少优先，杜绝大缺口番被饿死
+    prev_hist = service.store.get_kv("missing_hunt_history")
+    if not isinstance(prev_hist, dict):
+        prev_hist = {}
+
+    def _target_sort_key(r: dict[str, Any]) -> tuple[float, int, str]:
+        k = f"{r.get('show') or ''}|{int(r.get('season') or 1)}"
+        rec = prev_hist.get(k)
+        last_ts = float(rec.get("ts") or 0.0) if isinstance(rec, dict) else 0.0
+        return (last_ts, len(r.get("missing_episodes") or []), str(r.get("show") or ""))
+
+    targets.sort(key=_target_sort_key)
     targets = targets[: max(1, int(max_shows))]
 
     show_map = {(s.keyword, int(s.season or 1)): s for s in shows}
@@ -697,6 +707,7 @@ def run_missing_hunter(
                 if rs not in bucket:
                     bucket.append(rs)
         stamp = moment.strftime("%m-%d %H:%M")
+        now_ts = time.time()
         for entry in per_show_log:
             sh = str(entry.get("show") or "")
             sn = int(entry.get("season") or 1)
@@ -704,6 +715,7 @@ def run_missing_hunter(
                 continue
             hist[f"{sh}|{sn}"] = {
                 "at": stamp,
+                "ts": now_ts,
                 "torrents_found": int(entry.get("torrents_found") or 0),
                 "picks_selected": int(entry.get("picks_selected") or 0),
                 "submitted": int(sub_by_key.get((sh, sn), 0)),

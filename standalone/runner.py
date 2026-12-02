@@ -136,6 +136,7 @@ class AnimeService:
             ("anime115-airing-watch", self._airing_watch_loop),
             ("anime115-watch-steward", self._watch_steward_loop),
             ("anime115-dead-healer", self._dead_healer_loop),
+            ("anime115-missing-hunter", self._missing_hunter_loop),
         ):
             t = threading.Thread(target=target, name=name, daemon=True)
             t.start()
@@ -1007,6 +1008,19 @@ class AnimeService:
             if self.cancel.wait(self.cfg.heal_poll_seconds):
                 break
 
+    def _missing_hunter_loop(self) -> None:
+        """后台全自动 Round-Robin 缺集轮转巡检：每 2 小时自动补一批（6 部），保证所有缺集番 100% 轮到。"""
+        if self.cancel.wait(300):
+            return
+        while not self.cancel.is_set():
+            if not self.cfg.dry_run and time.monotonic() >= self._turbo_until:
+                try:
+                    self.execute_fill_missing(max_shows=6, trigger="auto_missing")
+                except Exception as exc:
+                    log.warning("后台自动缺集轮转异常：%s", exc)
+            if self.cancel.wait(7200):
+                break
+
     def offline_quota_cached(self, ttl_seconds: float = 300.0) -> dict:
         """带 5 分钟内存缓存的 115 离线配额与队列总数快照，避免驾驶舱刷新频繁请求 115。"""
         cookie_ok = bool(self.cfg.cookie_115 and "UID=" in self.cfg.cookie_115)
@@ -1360,6 +1374,11 @@ def _is_silent_noop_run(payload: dict) -> bool:
         return not (payload.get("submitted") or [])
     if trig == "auto_healer":
         return int(payload.get("healed_count") or 0) == 0
+    if trig == "auto_missing":
+        return (
+            int(payload.get("healed_strms") or 0) == 0
+            and not (payload.get("submitted") or [])
+        )
     return False
 
 

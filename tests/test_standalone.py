@@ -2103,6 +2103,38 @@ class DeadHashPrefilterAndLlmFallbackTest(unittest.TestCase):
             html = render_cockpit_html()
             self.assertIn("⚠️ 需关注", html)
             self.assertIn("⏳ 待轮到", html)
+            self.assertIn("withBtnLoading", html)
+            self.assertIn("JOB_LABELS", html)
+            self.assertNotIn("灵能百分组", html)
+
+    def test_five_sources_snapshot_and_steward_live_context(self):
+        """5 大磁力源初始快照全量展示；AI 管家自动注入订阅上下文与动漫片名防 911 误判声明。"""
+        from anime115.anime_names import Show
+        from standalone.runner import AnimeService
+        from standalone.sources import MultiSourceAggregator
+        from standalone.steward import _SYSTEM_PROMPT
+
+        agg = MultiSourceAggregator()
+        snap = agg.breaker.snapshot()
+        self.assertEqual(list(snap.keys()), ["anime_garden", "mikan", "nyaa", "acgnx", "dmhy"])
+        agg.close()
+
+        self.assertIn("我心里危险的东西", _SYSTEM_PROMPT)
+        self.assertIn("严禁输出求助热线", _SYSTEM_PROMPT)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = ServiceConfig.load(env={"ANIME115_DATA_DIR": tmp})
+            svc = AnimeService(cfg)
+            svc.watcher.load_all = lambda *_a, **_kw: (
+                [Show(keyword="我心里危险的东西", season=2), Show(keyword="租借女友", season=1)],
+                [],
+                {("我心里危险的东西", 2): 13, ("租借女友", 1): 60},
+                [],
+            )
+            ctx = svc.assistant._build_live_context()
+            self.assertIn("我心里危险的东西", ctx)
+            self.assertIn("租借女友", ctx)
+            self.assertIn("尚未轮到", ctx)
 
 
 if __name__ == "__main__":

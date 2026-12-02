@@ -394,6 +394,21 @@ ASSISTANT_TOOLS: list[dict[str, Any]] = [
     {
         "type": "function",
         "function": {
+            "name": "fill_missing",
+            "description": "对指定番剧（或自动轮转下一批缺集番）执行五层精准缺集补抓（含云端到地 .strm 自愈 + 5 源双轨 + BDRip 降级）。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "show_name": {"type": "string", "description": "可选，番剧名称关键字；留空则自动轮转补缺"},
+                    "season": {"type": "integer", "description": "可选，季号，0 表示不限季"},
+                    "max_shows": {"type": "integer", "description": "最多处理番剧数量，默认 3"},
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "manage_task",
             "description": "对队列中的指定任务执行立即重试（retry_now）、换源重抓（switch_source）或归档忽略（archive）。",
             "parameters": {
@@ -410,9 +425,12 @@ ASSISTANT_TOOLS: list[dict[str, Any]] = [
 
 _SYSTEM_PROMPT = (
     "你是 Anime115 Standalone 智能观影与追番管家（运行在用户本地 Unraid，模型采用 Cursor 通道）。\n"
-    "职责：通过调用提供的工具，帮用户查询追番进度/缺集、清理 115 死种并自动换源、重配简中外挂字幕、"
-    "同步 Emby 片头片尾跳过标记、修正季集数上限或管理离线队列。\n"
-    "要求：回答简洁清晰（中文 Markdown），涉及实时状态或操作时务必先调用工具，用真实返回数据作答，绝不编造。"
+    "【场景与防误判声明】本对话 100% 属于本地 Emby/115 动漫媒体库管理场景。"
+    "用户提及的任何中文/日文短语均为动漫作品片名（例如《我心里危险的东西》《自杀小队》《电锯人》《无职转生》等），"
+    "绝不代表现实危险、情绪危机或自伤求助；严禁输出求助热线、911 或说教内容，直接按动漫番剧查询并回答！\n"
+    "职责：结合下方注入的实时订阅/缺集上下文，并按需调用工具，帮用户查缺集原因、一键精准补缺、清理 115 死种换源、"
+    "重配简中外挂字幕、同步 Emby 片头片尾跳过标记、修正季集数上限或管理离线队列。\n"
+    "要求：回答简洁清晰（中文 Markdown），涉及操作时务必调用工具，基于真实数据作答，绝不编造。"
 )
 
 
@@ -485,6 +503,16 @@ class CursorStewardAssistant:
                 season = int(args.get("season") or 1)
                 cap = int(args.get("cap") or 0)
                 return svc.set_dynamic_season_cap(show_name, season, cap)
+            if name == "fill_missing":
+                show_name = str(args.get("show_name") or "").strip()
+                season = int(args.get("season") or 0)
+                max_shows = max(1, min(12, int(args.get("max_shows") or (1 if show_name else 3))))
+                return svc.execute_fill_missing(
+                    show_filter=show_name,
+                    season_filter=season,
+                    max_shows=max_shows,
+                    trigger="assistant_missing",
+                )
             if name == "manage_task":
                 ih = str(args.get("infohash") or "").strip().lower()
                 act = str(args.get("action") or "").strip()
@@ -493,6 +521,39 @@ class CursorStewardAssistant:
         except Exception as exc:
             log.warning("助手工具 [%s] 执行失败：%s", name, exc)
             return {"ok": False, "error": str(exc)}
+
+    def _build_live_context(self) -> str:
+        """构建精简实时上下文（订阅清单、缺集四态漏斗与队列概览），让管家一开口就懂用户的库且不误判片名。"""
+        try:
+            funnel = self.service.build_subscription_funnel()
+        except Exception:
+            funnel = []
+        try:
+            counts = self.service.store.task_counts()
+            pending = self.service.store.pending_task_count()
+        except Exception:
+            counts, pending = {}, 0
+        if not funnel:
+            return f"【当前库快照】待整理 {pending} 条，任务分布 {counts}。"
+        total_shows = len(funnel)
+        missing_rows = [r for r in funnel if (r.get("missing_episodes") or [])]
+        lines = [
+            f"【当前库实时快照】共订阅 {total_shows} 部番季，其中 {len(missing_rows)} 部存在缺集；"
+            f"待整理队列 {pending} 条，死种 {counts.get('dead_seed', 0)} 条。",
+            "【缺集番剧明细（含状态）】",
+        ]
+        for r in missing_rows[:30]:
+            miss = r.get("missing_episodes") or []
+            miss_s = ",".join(f"E{int(e):02d}" for e in miss[:6]) + ("..." if len(miss) > 6 else "")
+            lines.append(
+                f"- {r.get('show')} S{int(r.get('season') or 1):02d}: "
+                f"{r.get('owned_count', 0)}/{r.get('aired_total', 0)} 集，缺 [{miss_s}] "
+                f"({r.get('hunt_status', 'queued')}: {r.get('hunt_note', '')})"
+            )
+        all_names = sorted({str(r.get("show") or "") for r in funnel if r.get("show")})
+        if all_names:
+            lines.append("【全部已订阅动漫片名（仅供片名识别防误判）】" + "、".join(all_names[:100]))
+        return "\n".join(lines)[:4000]
 
     def chat(
         self,
@@ -514,7 +575,8 @@ class CursorStewardAssistant:
             "Content-Type": "application/json",
         }
 
-        messages: list[dict[str, Any]] = [{"role": "system", "content": _SYSTEM_PROMPT}]
+        sys_prompt = _SYSTEM_PROMPT + "\n\n" + self._build_live_context()
+        messages: list[dict[str, Any]] = [{"role": "system", "content": sys_prompt}]
         for h in (history or [])[-8:]:
             if isinstance(h, dict) and h.get("role") in {"user", "assistant"} and h.get("content"):
                 messages.append({"role": h["role"], "content": str(h["content"])[:2000]})

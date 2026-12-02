@@ -122,7 +122,10 @@ button:disabled { opacity: 0.5; cursor: not-allowed; }
   padding: 13px; display: flex; flex-direction: column; gap: 8px;
 }
 .show-top { display: flex; justify-content: space-between; gap: 8px; align-items: flex-start; }
-.show-title { font-weight: 700; font-size: 14px; line-height: 1.35; }
+.show-top .mono { white-space: nowrap; flex-shrink: 0; }
+.show-title { font-weight: 700; font-size: 14px; line-height: 1.35; min-width: 0; }
+.pill { white-space: nowrap; flex-shrink: 0; }
+button:disabled { opacity: 0.58; cursor: wait; }
 .progress-track { height: 6px; background: rgba(255,255,255,0.07); border-radius: 99px; overflow: hidden; }
 .progress-fill { height: 100%; background: linear-gradient(90deg, var(--accent), var(--ok)); border-radius: 99px; }
 .miss-row { font-size: 12px; color: #fda4af; min-height: 18px; }
@@ -144,7 +147,13 @@ th { color: var(--muted); font-weight: 600; font-size: 12px; }
   border: 1px solid rgba(16,185,129,0.28); font-size: 12.5px;
 }
 
-.chat-card { position: sticky; top: 82px; display: flex; flex-direction: column; height: calc(100vh - 104px); min-height: 540px; }
+.chat-card {
+  position: sticky; top: 146px; display: flex; flex-direction: column;
+  height: calc(100vh - 320px); min-height: 410px; max-height: calc(100vh - 160px);
+}
+@media (max-width: 1120px) {
+  .chat-card { position: static; height: 500px; max-height: none; }
+}
 .chat-log {
   flex: 1; overflow-y: auto; display: flex; flex-direction: column; gap: 10px;
   padding: 10px 4px; margin: 8px 0; border-top: 1px solid var(--border); border-bottom: 1px solid var(--border);
@@ -263,7 +272,7 @@ th { color: var(--muted); font-weight: 600; font-size: 12px; }
         <span class="chip" onclick="quickAsk('同步媒体库缺失的片头片尾跳过标记')">⏭️ 同步片头跳过</span>
       </div>
       <form class="chat-input" onsubmit="sendChat(event)">
-        <input id="chatInput" placeholder="例如：把灵能百分组第3季12集换个源重抓..." autocomplete="off" />
+        <input id="chatInput" placeholder="例如：把灵能百分百第1季补齐，或查下我心里危险的东西..." autocomplete="off" />
         <button type="submit" class="primary" id="chatSendBtn">发送</button>
       </form>
     </aside>
@@ -303,12 +312,12 @@ function promptToken() {
     loadCockpit(true);
   }
 }
-function toast(msg) {
+function toast(msg, ms = 4800) {
   const el = document.getElementById('toast');
   el.textContent = msg;
   el.style.display = 'block';
   clearTimeout(window._toastTimer);
-  window._toastTimer = setTimeout(() => { el.style.display = 'none'; }, 3600);
+  window._toastTimer = setTimeout(() => { el.style.display = 'none'; }, ms);
 }
 async function api(path, opts = {}) {
   const headers = Object.assign({'Content-Type': 'application/json'}, opts.headers || {});
@@ -325,9 +334,17 @@ async function api(path, opts = {}) {
 function initDayTabs() {
   const box = document.getElementById('dayTabs');
   const todayIdx = String((new Date().getDay() + 6) % 7);
+  const subs = (stateData && stateData.subscriptions) ? stateData.subscriptions : [];
+  const counts = {
+    all: subs.length,
+    missing: subs.filter(r => (r.missing_episodes || []).length > 0).length,
+    attention: subs.filter(r => r.hunt_status === 'attention').length,
+    queued: subs.filter(r => r.hunt_status === 'queued').length,
+  };
   box.innerHTML = DAYS.map(d => {
     const mark = d.id === todayIdx ? '·今' : '';
-    return `<span class="tab ${d.id === activeDay ? 'active' : ''}" onclick="setDay('${d.id}')">${d.label}${mark}</span>`;
+    const cnt = (d.id in counts && stateData) ? ` <span style="opacity:.75;font-size:11px;">${counts[d.id]}</span>` : '';
+    return `<span class="tab ${d.id === activeDay ? 'active' : ''}" onclick="setDay('${d.id}')">${d.label}${mark}${cnt}</span>`;
   }).join('');
 }
 function setDay(id) {
@@ -340,6 +357,7 @@ async function loadCockpit(manual = false) {
   try {
     const data = await api('/api/cockpit');
     stateData = data;
+    initDayTabs();
     renderTop(data);
     renderWatch(data);
     renderShows();
@@ -439,8 +457,9 @@ function renderShows() {
     const pct = Math.min(100, Math.round((owned / Math.max(1, aired)) * 100));
     const wdText = (r.weekday != null && r.weekday >= 0 && r.weekday <= 6) ? DAY_NAMES[r.weekday] : '完结/待定';
     const miss = r.missing_episodes || [];
+    const fullMiss = miss.map(e => 'E' + String(e).padStart(2,'0')).join(', ');
     const missText = miss.length
-      ? `缺集：${miss.slice(0, 8).map(e => 'E' + String(e).padStart(2,'0')).join(', ')}${miss.length > 8 ? '...' : ''}`
+      ? `<span title="完整缺集（共 ${miss.length} 集）：${esc(fullMiss)}">缺集：${miss.slice(0, 8).map(e => 'E' + String(e).padStart(2,'0')).join(', ')}${miss.length > 8 ? ` ... (共${miss.length}集)` : ''}</span>`
       : `<span style="color:#34d399">已播集齐（本地 ${owned} 集 · 外挂字幕 ${r.sub_count || 0}）</span>`;
     let diagBadge = '';
     if (miss.length) {
@@ -470,9 +489,9 @@ function renderShows() {
       <div class="progress-track"><div class="progress-fill" style="width:${pct}%"></div></div>
       <div class="miss-row">${missText}${diagBadge}</div>
       <div class="show-btns">
-        ${miss.length ? `<button class="sm primary" onclick='fillMissingShow(${showArg}, ${r.season || 1})'>🎯 精准补缺</button>` : `<button class="sm" onclick='grabShow(${showArg}, ${r.season || 1}, false)'>🔍 搜番</button>`}
-        <button class="sm" onclick='subShow(${showArg})'>💬 重配中字</button>
-        <button class="sm" onclick='introShow(${showArg})'>⏭️ 跳过片头</button>
+        ${miss.length ? `<button class="sm primary" onclick='fillMissingShow(this, ${showArg}, ${r.season || 1})'>🎯 精准补缺</button>` : `<button class="sm" onclick='grabShow(this, ${showArg}, ${r.season || 1}, false)'>🔍 搜番</button>`}
+        <button class="sm" onclick='subShow(this, ${showArg})'>💬 重配中字</button>
+        <button class="sm" onclick='introShow(this, ${showArg})'>⏭️ 跳过片头</button>
       </div>
     </div>`;
   }).join('');
@@ -486,8 +505,26 @@ function switchQueueTab(tab) {
   renderQueue();
 }
 
+const JOB_LABELS = {
+  daily: '每日搜片', organize: '整理入库', fill_missing: '缺集补抓',
+  heal: '死种自愈', subtitles: '字幕补全', intro_skip: '片头跳过',
+};
+const TRIGGER_LABELS = {
+  airing_turbo: '放送抢更', cockpit_missing: '手动补缺', auto_missing: '自动轮转补缺',
+  auto_healer: '自动死种自愈', cron: '定时巡检', new_subscribe: '新订阅秒搜',
+  cockpit: '驾驶舱手动', assistant_missing: 'AI管家补缺', ui_switch: '手动换源',
+  manual: '手动触发', fill_missing: '缺集补抓',
+};
+
 function renderQueue() {
   if (!stateData) return;
+  const qCnt = (stateData.queue_tasks || []).length;
+  const dCnt = (stateData.dead_seed_tasks || []).length;
+  const rCnt = (stateData.recent_runs || []).length;
+  document.getElementById('qtab-active').textContent = `待整理队列 ${qCnt}`;
+  document.getElementById('qtab-dead_seed').textContent = `已自愈死种 ${dCnt}`;
+  document.getElementById('qtab-runs').textContent = `最近运行流水 ${rCnt}`;
+
   const wrap = document.getElementById('queueTableWrap');
   if (activeQueueTab === 'runs') {
     const runs = stateData.recent_runs || [];
@@ -495,11 +532,11 @@ function renderQueue() {
     wrap.innerHTML = `<table><thead><tr><th>时间</th><th>作业</th><th>触发源</th><th>结果</th><th>提交/入库</th><th>备注</th></tr></thead><tbody>` +
       runs.map(r => `<tr>
         <td class="mono">${esc(r.finished_at)}</td>
-        <td><b>${esc(r.job)}</b></td>
-        <td class="mono">${esc(r.trigger || '-')}</td>
+        <td><b>${esc(JOB_LABELS[r.job] || r.job)}</b></td>
+        <td class="mono">${esc(TRIGGER_LABELS[r.trigger] || r.trigger || '后台调度')}</td>
         <td><span class="pill ${r.ok ? 'ok' : 'bad'}">${r.ok ? '成功' : '异常'}</span></td>
         <td>提交 ${r.submitted || 0} / 入库 ${r.organized || r.moved || 0}</td>
-        <td class="trunc">${esc(r.error || r.emby || '-')}</td>
+        <td class="trunc" title="${esc(r.error || r.emby || '')}">${esc(r.error || r.emby || '-')}</td>
       </tr>`).join('') + `</tbody></table>`;
     return;
   }
@@ -509,16 +546,19 @@ function renderQueue() {
     wrap.innerHTML = `<div style="color:var(--muted); font-size:13px; padding:12px;">${activeQueueTab === 'dead_seed' ? '暂无死种拉黑记录。' : '当前待整理队列清爽无积压！'}</div>`;
     return;
   }
-  wrap.innerHTML = `<table><thead><tr><th>番剧 / 季集</th><th>种子标题</th><th>原因 / 状态</th><th>冷却</th><th>救援操作</th></tr></thead><tbody>` +
+  const timeHdr = activeQueueTab === 'dead_seed' ? '拉黑时间' : '冷却';
+  const actHdr = activeQueueTab === 'dead_seed' ? '状态' : '救援操作';
+  wrap.innerHTML = `<table><thead><tr><th>番剧 / 季集</th><th>种子标题</th><th>原因 / 状态</th><th>${timeHdr}</th><th>${actHdr}</th></tr></thead><tbody>` +
     list.map(t => {
       const epTag = t.episode ? `S${String(t.season||1).padStart(2,'0')}E${String(t.episode).padStart(2,'0')}` : `S${String(t.season||1).padStart(2,'0')}整包`;
       const waitTxt = t.backoff_remaining_s > 0 ? `${Math.ceil(t.backoff_remaining_s / 60)}m` : '随时可扫';
+      const healedTime = String(t.healed_at || '').replace('T', ' ').slice(5, 16) || '-';
       const ih = esc(t.infohash);
       return `<tr>
         <td><b>${esc(t.show)}</b> <span class="mono">${esc(epTag)}</span></td>
         <td class="trunc" title="${esc(t.title)}">${esc(t.title)}<div class="mono">${ih.slice(0,12)}…</div></td>
         <td><span class="pill ${t.status === 'dead_seed' ? 'bad' : 'warn'}">${esc(t.reason || t.status)}</span></td>
-        <td class="mono">${activeQueueTab === 'dead_seed' ? esc((t.healed_at || '').slice(5,16)) : waitTxt}</td>
+        <td class="mono">${activeQueueTab === 'dead_seed' ? esc(healedTime) : waitTxt}</td>
         <td style="white-space:nowrap;">
           ${activeQueueTab === 'active' ? `
             <button class="sm primary" onclick="taskAct('${ih}','switch_source')">🔄 换源重抓</button>
@@ -530,38 +570,80 @@ function renderQueue() {
     }).join('') + `</tbody></table>`;
 }
 
+let _fastPollTimer = null;
+function startLiveStatusPoll() {
+  stopLiveStatusPoll();
+  _fastPollTimer = setInterval(async () => {
+    try {
+      const st = await api('/status');
+      document.getElementById('stateText').textContent = `${st.state || '运行中'} · ${st.progress || ''}`;
+    } catch (_) {}
+  }, 2000);
+}
+function stopLiveStatusPoll() {
+  if (_fastPollTimer) { clearInterval(_fastPollTimer); _fastPollTimer = null; }
+}
+async function withBtnLoading(btn, loadingText, fn) {
+  const orig = btn ? btn.innerHTML : '';
+  if (btn) { btn.disabled = true; btn.textContent = loadingText; }
+  startLiveStatusPoll();
+  try {
+    return await fn();
+  } finally {
+    stopLiveStatusPoll();
+    if (btn) { btn.disabled = false; btn.innerHTML = orig; }
+  }
+}
+
 async function triggerJob(job) {
-  toast(`已派发后台任务：${job}`);
+  toast(`已派发后台任务：${JOB_LABELS[job] || job}，顶部状态栏将实时更新进度...`);
+  startLiveStatusPoll();
   const r = await api(`/run?job=${encodeURIComponent(job)}`, {method: 'POST'});
-  toast(r.message || (r.ok ? `任务 ${job} 已启动` : r.error));
-  setTimeout(() => loadCockpit(false), 2000);
+  toast(r.message || (r.ok ? `任务 ${JOB_LABELS[job] || job} 已启动` : r.error));
+  setTimeout(() => { stopLiveStatusPoll(); loadCockpit(false); }, 12000);
 }
-async function grabShow(show, season, sw) {
+async function grabShow(btn, show, season, sw) {
   toast(`正在多源检索：${show} S${season}...`);
-  const r = await api('/api/show/grab', {method: 'POST', body: JSON.stringify({show, season, switch_source: sw})});
-  const subCnt = (r.submitted || []).length;
-  toast(r.ok ? `${show} 搜片完成：新提交 ${subCnt} 条离线` : (`搜片失败：${r.error}`));
-  loadCockpit(false);
+  await withBtnLoading(btn, '⏳ 搜片中...', async () => {
+    const r = await api('/api/show/grab', {method: 'POST', body: JSON.stringify({show, season, switch_source: sw})});
+    const subCnt = (r.submitted || []).length;
+    toast(r.ok ? `${show} 搜片完成：新提交 ${subCnt} 条离线` : (`搜片失败：${r.error}`), 6000);
+    await loadCockpit(false);
+  });
 }
-async function fillMissingShow(show, season) {
-  toast(`正在全 5 源精准补缺：${show} S${season}（中字优先+BDRip降级）...`);
-  const r = await api('/api/missing/fill', {method: 'POST', body: JSON.stringify({show, season, allow_raw_fallback: true, max_shows: 1})});
-  const subCnt = (r.submitted || []).length;
-  const fbCnt = r.fallback_raw_picks || 0;
-  toast(r.ok ? `${show} 精准补缺完成：新提交 ${subCnt} 条离线（含 BDRip 降级 ${fbCnt}）` : (`精准补缺失败：${r.error}`));
-  loadCockpit(false);
+async function fillMissingShow(btn, show, season) {
+  toast(`正在五层精准补缺：${show} S${season}（云端自愈 → 5源中字 → BDRip降级）...`, 8000);
+  await withBtnLoading(btn, '⏳ 补缺中...', async () => {
+    const r = await api('/api/missing/fill', {method: 'POST', body: JSON.stringify({show, season, allow_raw_fallback: true, max_shows: 1})});
+    if (!r.ok) {
+      toast(`精准补缺失败：${r.error}`, 6000);
+    } else {
+      const subCnt = (r.submitted || []).length;
+      const healCnt = r.healed_strms || 0;
+      const ps = (r.per_show || [])[0] || {};
+      const foundCnt = ps.torrents_found || 0;
+      const reasons = [...new Set((r.notes || []).map(n => n.reason).filter(Boolean))].slice(0, 2).join(' / ');
+      const extra = reasons ? `（${reasons}）` : '';
+      toast(`${show} S${season} 补缺完成：云端自愈 ${healCnt} 集 · 5源搜到 ${foundCnt} 条 · 新提交 ${subCnt} 条${extra}`, 7500);
+    }
+    await loadCockpit(false);
+  });
 }
-async function subShow(show) {
+async function subShow(btn, show) {
   toast(`正在为 ${show} 检索简中外挂字幕...`);
-  const r = await api('/api/show/subtitles', {method: 'POST', body: JSON.stringify({target: show, force: true})});
-  toast(r.ok ? `${show} 字幕重配完成：写入 ${r.written || 0} 集` : (`字幕补全失败：${r.error}`));
-  loadCockpit(false);
+  await withBtnLoading(btn, '⏳ 配字幕...', async () => {
+    const r = await api('/api/show/subtitles', {method: 'POST', body: JSON.stringify({target: show, force: true})});
+    toast(r.ok ? `${show} 字幕重配完成：写入 ${r.written || 0} 集` : (`字幕补全失败：${r.error}`), 5500);
+    await loadCockpit(false);
+  });
 }
-async function introShow(show) {
+async function introShow(btn, show) {
   toast(`正在为 ${show} 同步 Emby 片头片尾跳过...`);
-  const r = await api('/api/show/intro_skip', {method: 'POST', body: JSON.stringify({target: show, force: false})});
-  toast(r.ok ? `${show} 片头跳过同步完成：新增 ${r.written || 0} 集` : (`同步失败：${r.error}`));
-  loadCockpit(false);
+  await withBtnLoading(btn, '⏳ 同步中...', async () => {
+    const r = await api('/api/show/intro_skip', {method: 'POST', body: JSON.stringify({target: show, force: false})});
+    toast(r.ok ? `${show} 片头跳过同步完成：新增 ${r.written || 0} 集` : (`同步失败：${r.error}`), 5500);
+    await loadCockpit(false);
+  });
 }
 async function taskAct(infohash, action) {
   toast(`正在对任务 ${infohash.slice(0,8)} 执行 ${action}...`);

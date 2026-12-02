@@ -185,9 +185,10 @@ def merge_torrents(batches: list[list[Torrent]]) -> list[Torrent]:
 class CircuitBreaker:
     """单站点连续失败熔断器：连续失败 >= threshold 次冷却 cooldown 秒，不拖慢整体响应。"""
 
-    def __init__(self, threshold: int = 2, cooldown: float = 300.0):
+    def __init__(self, threshold: int = 2, cooldown: float = 300.0, known_names: list[str] | None = None):
         self.threshold = threshold
         self.cooldown = cooldown
+        self._known_names: list[str] = [str(n).strip() for n in (known_names or ()) if str(n).strip()]
         self._lock = threading.Lock()
         self._failures: dict[str, int] = {}
         self._open_until: dict[str, float] = {}
@@ -219,7 +220,8 @@ class CircuitBreaker:
     def snapshot(self) -> dict[str, dict]:
         now = time.monotonic()
         with self._lock:
-            names = sorted(set(self._ok_count) | set(self._err_count) | set(self._open_until))
+            seen_names = set(self._ok_count) | set(self._err_count) | set(self._open_until)
+            ordered = list(self._known_names) + sorted(seen_names - set(self._known_names))
             return {
                 n: {
                     "ok": self._ok_count.get(n, 0),
@@ -227,7 +229,7 @@ class CircuitBreaker:
                     "cooling_seconds": max(0, int(self._open_until.get(n, 0.0) - now)),
                     "last_error": self._last_error.get(n, ""),
                 }
-                for n in names
+                for n in ordered
             }
 
 
@@ -243,7 +245,7 @@ class MultiSourceAggregator:
     ):
         self.sources = [s.lower().strip() for s in (sources or ["anime_garden", "mikan", "nyaa", "acgnx", "dmhy"]) if s.strip()]
         self.proxy = _normalize_proxy(proxy)
-        self.breaker = CircuitBreaker(threshold=2, cooldown=300.0)
+        self.breaker = CircuitBreaker(threshold=2, cooldown=300.0, known_names=self.sources)
         self._owns_client = http_client is None
         self.http = http_client or httpx.Client(
             timeout=timeout,
