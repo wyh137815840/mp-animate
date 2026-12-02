@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import threading
 from contextlib import asynccontextmanager
@@ -76,7 +77,9 @@ def create_app(config: ServiceConfig | None = None, start_loops: bool = True) ->
         season = int((body or {}).get("season") or 1)
         episode = int((body or {}).get("episode") or 0)
         sw = bool((body or {}).get("switch_source", False))
-        return service.grab_single_show(show, season=season, episode=episode, switch_source=sw, trigger="cockpit")
+        return await asyncio.to_thread(
+            service.grab_single_show, show, season=season, episode=episode, switch_source=sw, trigger="cockpit"
+        )
 
     @app.post("/api/show/subtitles")
     async def api_show_subtitles(request: Request):
@@ -87,7 +90,7 @@ def create_app(config: ServiceConfig | None = None, start_loops: bool = True) ->
         target = str((body or {}).get("target") or "").strip()
         force = bool((body or {}).get("force", True))
         limit = int((body or {}).get("limit") or 80)
-        return service.execute_subtitles(root=target, force=force, limit=limit)
+        return await asyncio.to_thread(service.execute_subtitles, root=target, force=force, limit=limit)
 
     @app.post("/api/show/intro_skip")
     async def api_show_intro_skip(request: Request):
@@ -98,7 +101,7 @@ def create_app(config: ServiceConfig | None = None, start_loops: bool = True) ->
         target = str((body or {}).get("target") or "").strip()
         force = bool((body or {}).get("force", False))
         limit = int((body or {}).get("limit") or 150)
-        return service.execute_intro_skip(root=target, force=force, limit=limit)
+        return await asyncio.to_thread(service.execute_intro_skip, root=target, force=force, limit=limit)
 
     @app.post("/api/missing/fill")
     async def api_missing_fill(request: Request):
@@ -110,7 +113,8 @@ def create_app(config: ServiceConfig | None = None, start_loops: bool = True) ->
         season = int((body or {}).get("season") or 0)
         raw_fb = bool((body or {}).get("allow_raw_fallback", True))
         max_shows = int((body or {}).get("max_shows") or 12)
-        return service.execute_fill_missing(
+        return await asyncio.to_thread(
+            service.execute_fill_missing,
             show_filter=show,
             season_filter=season,
             allow_raw_fallback=raw_fb,
@@ -125,7 +129,7 @@ def create_app(config: ServiceConfig | None = None, start_loops: bool = True) ->
             return denied
         body = await request.json()
         action = str((body or {}).get("action") or "").strip()
-        return service.task_action(infohash, action)
+        return await asyncio.to_thread(service.task_action, infohash, action)
 
     @app.post("/api/assistant")
     async def api_assistant(request: Request):
@@ -136,7 +140,9 @@ def create_app(config: ServiceConfig | None = None, start_loops: bool = True) ->
         msg = str((body or {}).get("message") or "").strip()
         history = (body or {}).get("history")
         model = (body or {}).get("model")
-        return service.assistant.chat(msg, history=history if isinstance(history, list) else None, model=model)
+        return await asyncio.to_thread(
+            service.assistant.chat, msg, history=history if isinstance(history, list) else None, model=model
+        )
 
     @app.post("/webhook/emby")
     async def emby_webhook(request: Request):
@@ -159,7 +165,9 @@ def create_app(config: ServiceConfig | None = None, start_loops: bool = True) ->
                 payload = await request.json()
         except Exception as exc:
             return JSONResponse({"ok": False, "error": f"bad webhook payload: {exc}"}, status_code=400)
-        return service.watch_steward.handle_emby_webhook(payload if isinstance(payload, dict) else {})
+        return await asyncio.to_thread(
+            service.watch_steward.handle_emby_webhook, payload if isinstance(payload, dict) else {}
+        )
 
     @app.post("/webhook/mp")
     async def mp_webhook(request: Request):
