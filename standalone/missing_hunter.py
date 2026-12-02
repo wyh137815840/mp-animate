@@ -231,6 +231,11 @@ def run_missing_hunter(
     candidate_picks: list[Pick] = []
     fallback_total = 0
     per_show_log: list[dict[str, Any]] = []
+    dead_hashes = {
+        str(ih).strip().lower()
+        for ih, row in (seen.get("hashes") or {}).items()
+        if isinstance(row, dict) and row.get("status") in {"failed", "no_pack", "empty_pack", "dead_seed", "missing_retry"}
+    }
 
     for row in targets:
         if service.cancel.is_set():
@@ -242,8 +247,15 @@ def run_missing_hunter(
 
         unlocked = unlock_false_moved_seen(seen, sname, snum, miss_eps)
         unlocked_total += unlocked
+        if unlocked:
+            dead_hashes = {
+                str(ih).strip().lower()
+                for ih, hrow in (seen.get("hashes") or {}).items()
+                if isinstance(hrow, dict) and hrow.get("status") in {"failed", "no_pack", "empty_pack", "dead_seed", "missing_retry"}
+            }
 
-        torrents = service.sources.search_missing(show_obj, miss_eps, cancel=service.cancel)
+        raw_torrents = service.sources.search_missing(show_obj, miss_eps, cancel=service.cancel)
+        torrents = [t for t in raw_torrents if str(t.infohash or "").strip().lower() not in dead_hashes]
         picks, fb_cnt = select_missing_picks(
             show_obj,
             torrents,
@@ -253,6 +265,23 @@ def run_missing_hunter(
             allow_raw_fallback=allow_raw_fallback,
         )
         fallback_total += fb_cnt
+
+        # 若正则双轨后仍有未覆盖缺集，且已启用低成本 LLM 兜底解析，则批量捞回异名/缩写候选
+        covered_now: set[int] = set()
+        picked_hashes = {(p.torrent.infohash or "").lower() for p in picks}
+        miss_set = set(miss_eps)
+        for p in picks:
+            covered_now.update(pick_covered_missing(p, miss_set))
+        still_uncovered = sorted(miss_set - covered_now)
+        llm_rescued = 0
+        if still_uncovered and getattr(service, "llm_parser", None) and service.llm_parser.configured:
+            leftover = [t for t in torrents if (t.infohash or "").lower() not in picked_hashes]
+            for t_obj, r_sn, r_ep in service.llm_parser.rescue_missing_candidates(sname, snum, still_uncovered, leftover):
+                if (t_obj.infohash or "").lower() in picked_hashes:
+                    continue
+                picks.append(Pick(sname, r_sn, r_ep, t_obj, 25))
+                picked_hashes.add((t_obj.infohash or "").lower())
+                llm_rescued += 1
 
         unblocked = [p for p in picks if not _episode_blocked(seen, p, moment)]
         candidate_picks.extend(unblocked)
@@ -264,6 +293,7 @@ def run_missing_hunter(
                 "torrents_found": len(torrents),
                 "picks_selected": len(unblocked),
                 "raw_fallback": fb_cnt,
+                "llm_rescued": llm_rescued,
                 "unlocked_moved": unlocked,
             }
         )

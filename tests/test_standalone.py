@@ -1649,5 +1649,154 @@ class ParsingAndMegaSeasonFixTest(unittest.TestCase):
         self.assertEqual(notes_normal[0]["reason"], "季数不对")
 
 
+class DeadHashPrefilterAndLlmFallbackTest(unittest.TestCase):
+    def test_dead_hash_filtered_before_select_one_unblocks_backup_pack(self):
+        import types
+        from anime115.anime_dmhy import SearchOptions, Torrent
+        from anime115.anime_jobs import JobConfig, run_daily
+        from anime115.anime_names import Show
+
+        now = datetime.now(timezone.utc)
+        show = Show(keyword="杜鹃的婚约", aliases=["Kakkou no Iinazuke"], season=2)
+        # 12 条死掉的单集（已标 no_pack）+ 1 个健康的 LoliHouse 01-12 合集
+        dead_singles = [
+            Torrent(
+                f"[黒ネズミたち] 杜鹃的婚约 第二季 / Kakkou no Iinazuke Season 2 - {ep:02d} (B-Global 1920x1080 HEVC).mkv",
+                f"{ep:040x}",
+                f"magnet:?xt=urn:btih:{ep:040x}",
+                400 * 1024 * 1024,
+                now,
+            )
+            for ep in range(1, 13)
+        ]
+        pack_ih = "f" * 40
+        pack_torrent = Torrent(
+            "[LoliHouse] 杜鹃的婚约 第二季 / Kakkou no Iinazuke S2 [01-12 合集][WebRip 1080p HEVC-10bit][简繁内封]",
+            pack_ih,
+            f"magnet:?xt=urn:btih:{pack_ih}",
+            4 * 1024 ** 3,
+            now,
+        )
+        seen = {
+            "hashes": {
+                t.infohash: {"status": "no_pack", "show": "杜鹃的婚约", "season": 2, "episode": i + 1}
+                for i, t in enumerate(dead_singles)
+            },
+            "episodes": {f"杜鹃的婚约|2|{i + 1}": t.infohash for i, t in enumerate(dead_singles)},
+        }
+
+        submitted_magnets = []
+
+        class FakeSess:
+            cancel = None
+
+            def check_login(self):
+                return True
+
+            def quota(self):
+                return {"data": {"surplus": 100}}
+
+            def ensure_dir(self, p):
+                return types.SimpleNamespace(path=p, fileid="999")
+
+            def list_dir(self, _p):
+                return []
+
+            def sleep(self, _s):
+                pass
+
+            def add_offline(self, magnet, _fid):
+                submitted_magnets.append(magnet)
+                return {"state": True, "code": 0, "data": {}}
+
+        cfg = JobConfig(
+            dry_run=False,
+            skip_owned=False,
+            search=SearchOptions(resolution="1080", require_sub=True, allow_batch=True, lookback_hours=100000),
+            offline_gap_seconds=0,
+        )
+        res = run_daily([show], FakeSess(), lambda _s: [*dead_singles, pack_torrent], seen, now, cfg)
+        self.assertTrue(res["ok"])
+        self.assertEqual(len(res["submitted"]), 1)
+        self.assertEqual(res["submitted"][0]["infohash"], pack_ih)
+        self.assertEqual(submitted_magnets, [pack_torrent.magnet])
+
+    def test_llm_fallback_parser_guardrails_cache_and_decide_move_hook(self):
+        from unittest.mock import patch
+        from anime115.anime_dmhy import Torrent
+        from anime115.anime_jobs import Node, _decide_move
+        from standalone.llm_parser import LlmFallbackParser
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store = StateStore(Path(tmp) / "llm.db")
+            cfg = ServiceConfig.load(
+                env={
+                    "ANIME115_DATA_DIR": tmp,
+                    "LLM_BASE_URL": "http://192.168.3.9:3430/v1",
+                    "LLM_API_KEY": "test-key",
+                    "LLM_PARSE_MODEL": "cursor/grok-4.7@500k",
+                }
+            )
+            parser = LlmFallbackParser(cfg, store=store)
+            self.assertTrue(parser.configured)
+            self.assertEqual(parser.model, "cursor/grok-4.7@500k")
+
+            calls = {"n": 0}
+            scripted = [
+                '{"season": 1, "episode": 7, "is_extra": false, "confidence": 0.94, "reason": "Roman VII"}',
+                '{"season": 1, "episode": 99, "is_extra": false, "confidence": 0.95}',  # 超出 season_cap 必须拒绝
+                '{"matched_folder": "相反的你和我 (2026)", "confidence": 0.93}',
+                '{"matches": [{"index": 0, "season": 2, "episode": 5, "confidence": 0.91}]}',
+            ]
+
+            class FakeResp:
+                def __init__(self, txt):
+                    self.status_code = 200
+                    self._txt = txt
+
+                def json(self):
+                    return {"choices": [{"message": {"content": self._txt}}]}
+
+            def fake_post(self_c, url, headers=None, json=None):
+                idx = calls["n"]
+                calls["n"] += 1
+                return FakeResp(scripted[idx])
+
+            with patch("httpx.Client.post", new=fake_post):
+                # 1. 高置信度解析成功并写入 SQLite 缓存，第二次命中缓存不增加 HTTP 次数
+                self.assertEqual(parser.parse_episode_filename("测试番", "StrangeName_VII.mkv", 1, 12), (1, 7))
+                self.assertEqual(parser.parse_episode_filename("测试番", "StrangeName_VII.mkv", 1, 12), (1, 7))
+                self.assertEqual(calls["n"], 1)
+
+                # 2. 超出 season_cap 的幻觉集号必须被物理护栏拒绝
+                self.assertIsNone(parser.parse_episode_filename("测试番", "StrangeName_XCIX.mkv", 1, 12))
+                self.assertEqual(calls["n"], 2)
+
+                # 3. 目录别名去重匹配
+                self.assertEqual(
+                    parser.match_existing_folder("正相反的你与我", ["相反的你和我 (2026)", "其他番"]),
+                    "相反的你和我 (2026)",
+                )
+
+                # 4. 缺集猎手批量兜底捞回
+                cand = Torrent("AbbrevTitle ep_five 1080p.mkv", "e" * 40, "magnet:?xt=urn:btih:" + "e" * 40, 300_000_000)
+                rescued = parser.rescue_missing_candidates("测试番", 2, [5], [cand])
+                self.assertEqual(len(rescued), 1)
+                self.assertEqual((rescued[0][1], rescued[0][2]), (2, 5))
+
+            # 5. _decide_move 遇正则无法识别文件名时，安全调用 episode_parser 钩子
+            weird_node = Node("/inbox/StrangeName_VII.mkv", "StrangeName_VII.mkv", False, 300_000_000)
+            d = _decide_move(
+                {"show": "测试番", "season": 1, "episode": 0, "title": "StrangeTitle"},
+                [weird_node],
+                "/动漫",
+                "/inbox",
+                {("测试番", 1): 12},
+                episode_parser=parser.parse_episode_filename,
+            )
+            self.assertEqual(d["action"], "move")
+            self.assertEqual((d["season"], d["episode"]), (1, 7))
+
+
 if __name__ == "__main__":
     unittest.main()

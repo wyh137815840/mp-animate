@@ -357,6 +357,9 @@ class JobConfig:
     turbo_hashes: set[str] = field(default_factory=set)
     # 每季的集数上限：{(剧名, 季): 集数}。用来挡住跨季绝对集数写错集。
     season_caps: dict = field(default_factory=dict)
+    # 可选低成本 LLM 兜底解析钩子（仅在正则无法识别时触发，默认 None 不影响原插件）
+    llm_episode_parser: object = None
+    llm_folder_matcher: object = None
 
 
 def _same_show_prefix(left: str, right: str) -> bool:
@@ -439,7 +442,19 @@ def run_daily(shows, session, entries_of, seen, now: datetime, config: JobConfig
         return {"ok": False, "error": "未配置追更", "picks": [], "dry_run": config.dry_run}
     inbox = _dated_inbox(config, now)
     started = time.monotonic()
-    picks, notes = select_shows(shows, entries_of, config.search, now)
+    dead_hashes = {
+        str(ih).strip().lower()
+        for ih, row in ((seen or {}).get("hashes") or {}).items()
+        if isinstance(row, dict) and row.get("status") in ("failed", "no_pack", "empty_pack", "dead_seed", "missing_retry")
+    }
+
+    def _entries_without_dead(show):
+        raw = entries_of(show) or []
+        if not dead_hashes:
+            return raw
+        return [t for t in raw if str(getattr(t, "infohash", "") or "").strip().lower() not in dead_hashes]
+
+    picks, notes = select_shows(shows, _entries_without_dead, config.search, now)
     # 「查库里已有」要列很多目录，115 慢时能吃掉几十分钟。这一段单独给时限，
     # 超了就按「查不到」放行：宁可多下一个已有的集，也不要把整轮拖死。
     owned_deadline = time.monotonic() + _OWNED_CHECK_BUDGET
@@ -822,7 +837,14 @@ def _organize_one(task, session, library, config, moves, offline=None, round_dea
         return
     if not config.dry_run and task.get("pack_miss_count"):
         task.pop("pack_miss_count", None)
-    decision = _decide_move(task, files, library, pack, config.season_caps)
+    decision = _decide_move(
+        task,
+        files,
+        library,
+        pack,
+        config.season_caps,
+        episode_parser=config.llm_episode_parser,
+    )
     decision["pack"] = pack
     if (decision.get("reason") == "没有视频" and confirmed and not files):
         # 包确实在（收件箱里列出来了），但里面一个文件都没有：
@@ -845,7 +867,13 @@ def _organize_one(task, session, library, config, moves, offline=None, round_dea
         deadline = max(deadline, time.monotonic() + _move_budget(config, n_nodes))
         if round_deadline is not None:
             deadline = min(deadline, round_deadline)
-        show_folder, why = _show_folder(session, library, task.get("show") or "", deadline)
+        show_folder, why = _show_folder(
+            session,
+            library,
+            task.get("show") or "",
+            deadline,
+            folder_matcher=config.llm_folder_matcher,
+        )
         if why:
             decision["action"] = "leave"
             decision["reason"] = why
@@ -1538,7 +1566,7 @@ def resolve_show_folder(names: list[str], show: str) -> tuple[str, str]:
     return wanted, ""
 
 
-def _show_folder(session, library: str, show: str, deadline: float = None) -> tuple[str, str]:
+def _show_folder(session, library: str, show: str, deadline: float = None, folder_matcher=None) -> tuple[str, str]:
     try:
         children = _list_dir(session, library, deadline)
     except JobStopped:
@@ -1546,7 +1574,15 @@ def _show_folder(session, library: str, show: str, deadline: float = None) -> tu
     except Exception:
         children = []
     names = [item.name for item in children if getattr(item, "is_dir", False)]
-    return resolve_show_folder(names, show)
+    folder, why = resolve_show_folder(names, show)
+    if not why and folder and folder not in names and callable(folder_matcher) and names:
+        try:
+            matched = folder_matcher(show, names)
+            if matched and matched in names:
+                return matched, ""
+        except Exception:
+            pass
+    return folder, why
 
 
 class _OwnedIndex:
@@ -2978,7 +3014,7 @@ def _resolve_episode(show: str, stated_season: int, fallback_season: int,
 
 
 def _decide_move(task: dict, files: list[Node], library: str, pack_name: str = "",
-                 season_caps: dict = None) -> dict:
+                 season_caps: dict = None, episode_parser=None) -> dict:
     # 整包优先：包里多集时按每集自己的集数拆开入库。
     all_videos = [
         item for item in _real_videos(files)
@@ -3060,8 +3096,16 @@ def _decide_move(task: dict, files: list[Node], library: str, pack_name: str = "
     parsed = _episode_of_name(video.name, task_season)
     from_file = parsed is not None
     if parsed is None:
-        # 文件名里没有集数：只能靠任务标题认，标题也没有就说明这一集认不准。
+        # 文件名里没有集数：只能靠任务标题认，标题也没有就交由可选 LLM 兜底识别一次。
         parsed = _episode_of_name(str(task.get("title") or ""), task_season)
+    if parsed is None and callable(episode_parser):
+        cap_hint = _season_cap(season_caps or {}, str(task.get("show") or ""), task_season or 1)
+        try:
+            llm_res = episode_parser(str(task.get("show") or ""), video.name, task_season or 1, cap_hint)
+            if isinstance(llm_res, (tuple, list)) and len(llm_res) == 2:
+                parsed = (int(llm_res[0]), int(llm_res[1]))
+        except Exception:
+            parsed = None
     if parsed is None:
         return {"action": "leave", "reason": "uncertain", "task": task.get("infohash"), "nodes": []}
     season, episode = parsed

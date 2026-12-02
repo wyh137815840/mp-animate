@@ -41,6 +41,7 @@ from .config import ServiceConfig
 from .emby import EmbyClient
 from .healer import heal_dead_seeds
 from .intro_skip import IntroSkipper
+from .llm_parser import LlmFallbackParser
 from .missing_hunter import run_missing_hunter
 from .mp_watcher import MoviePilotClient, SubscriptionWatcher
 from .play import Direct115Resolver, build_play_url, choose_strm_template
@@ -92,6 +93,7 @@ class AnimeService:
         self.resolver = Direct115Resolver(config.cookie_115)
         self.subtitles = SubtitleBackfiller(proxy=config.proxy_host)
         self.intro_skip = IntroSkipper(self.emby, store=self.store, proxy=config.proxy_host)
+        self.llm_parser = LlmFallbackParser(config, store=self.store)
         self.watch_steward = WatchSteward(self)
         self.assistant = CursorStewardAssistant(self)
         self._quota_cache: tuple[float, dict] = (0.0, {})
@@ -212,6 +214,8 @@ class AnimeService:
             organize_backoff=self.cfg.organize_backoff if organize_backoff is None else organize_backoff,
             turbo_hashes=set(turbo_hashes or ()),
             season_caps=season_caps or {},
+            llm_episode_parser=self.llm_parser.parse_episode_filename if self.llm_parser.configured else None,
+            llm_folder_matcher=self.llm_parser.match_existing_folder if self.llm_parser.configured else None,
         )
 
     def _session(self) -> CookieSession:

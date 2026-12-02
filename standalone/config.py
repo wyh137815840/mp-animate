@@ -118,6 +118,8 @@ class ServiceConfig:
     llm_base_url: str = "http://192.168.3.9:3430/v1"
     llm_api_key: str = ""
     llm_model: str = "cursor/auto"
+    llm_parse_enabled: bool = True
+    llm_parse_model: str = ""
 
     # 多站点启用顺序（逗号分隔）
     sources: list[str] = field(default_factory=lambda: ["anime_garden", "mikan", "nyaa", "acgnx", "dmhy"])
@@ -213,6 +215,12 @@ class ServiceConfig:
                 "cursor/auto"
                 if "qwen" in str(pick("LLM_MODEL", "llm_model", "cursor/auto")).lower()
                 else (str(pick("LLM_MODEL", "llm_model", "cursor/auto")).strip() or "cursor/auto")
+            ),
+            llm_parse_enabled=_as_bool(pick("LLM_PARSE_ENABLED", "llm_parse_enabled", True), True),
+            llm_parse_model=(
+                ""
+                if "qwen" in str(pick("LLM_PARSE_MODEL", "llm_parse_model", "")).lower()
+                else str(pick("LLM_PARSE_MODEL", "llm_parse_model", "")).strip()
             ),
             sources=sources or ["dmhy"],
         )
