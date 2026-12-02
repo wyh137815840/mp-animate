@@ -180,7 +180,8 @@ th { color: var(--muted); font-weight: 600; font-size: 12px; }
       </div>
     </div>
     <div class="actions">
-      <button class="primary" onclick="triggerJob('heal')">🩺 死种自愈换源</button>
+      <button class="primary" onclick="triggerJob('fill_missing')">🎯 一键缺集清零</button>
+      <button onclick="triggerJob('heal')">🩺 死种自愈换源</button>
       <button onclick="triggerJob('airing')">📡 放送抢更</button>
       <button onclick="triggerJob('organize')">📦 立即整理</button>
       <button onclick="triggerJob('intro_skip')">⏭️ 片头片尾同步</button>
@@ -427,28 +428,31 @@ function renderShows() {
   }
   grid.innerHTML = rows.map(r => {
     const owned = r.owned_count || 0;
-    const total = r.target_total || owned || 12;
-    const pct = Math.min(100, Math.round((owned / Math.max(1, total)) * 100));
+    const aired = r.aired_total || r.target_total || owned || 12;
+    const total = r.target_total || aired || 12;
+    const pct = Math.min(100, Math.round((owned / Math.max(1, aired)) * 100));
     const wdText = (r.weekday != null && r.weekday >= 0 && r.weekday <= 6) ? DAY_NAMES[r.weekday] : '完结/待定';
     const miss = r.missing_episodes || [];
     const missText = miss.length
       ? `缺集：${miss.slice(0, 8).map(e => 'E' + String(e).padStart(2,'0')).join(', ')}${miss.length > 8 ? '...' : ''}`
-      : `<span style="color:#34d399">已齐（本地 ${owned} 集 · 外挂字幕 ${r.sub_count || 0}）</span>`;
+      : `<span style="color:#34d399">已播集齐（本地 ${owned} 集 · 外挂字幕 ${r.sub_count || 0}）</span>`;
     const showArg = JSON.stringify(r.show);
+    const progLabel = (r.aired_total && total > r.aired_total)
+      ? `已入库 ${owned} / 已播 ${r.aired_total} 集（共 ${total}）`
+      : `已入库 ${owned} / ${total || '?'} 集`;
     return `<div class="show-card">
       <div class="show-top">
         <div class="show-title">${esc(r.show)} <span class="pill">S${String(r.season || 1).padStart(2,'0')}</span></div>
         <span class="mono">${esc(wdText)}</span>
       </div>
       <div style="display:flex; justify-content:space-between; font-size:12px; color:var(--muted);">
-        <span>已入库 ${owned} / ${r.target_total || '?'} 集</span>
-        <span>${r.air_date ? '最近放送 ' + esc(r.air_date) : ''}</span>
+        <span>${progLabel}</span>
+        <span>${r.air_date ? '放送 ' + esc(r.air_date) : ''}</span>
       </div>
       <div class="progress-track"><div class="progress-fill" style="width:${pct}%"></div></div>
       <div class="miss-row">${missText}</div>
       <div class="show-btns">
-        <button class="sm primary" onclick='grabShow(${showArg}, ${r.season || 1}, false)'>🔍 搜番补集</button>
-        ${miss.length ? `<button class="sm" onclick='grabShow(${showArg}, ${r.season || 1}, true)'>🔄 换源补缺</button>` : ''}
+        ${miss.length ? `<button class="sm primary" onclick='fillMissingShow(${showArg}, ${r.season || 1})'>🎯 精准补缺</button>` : `<button class="sm" onclick='grabShow(${showArg}, ${r.season || 1}, false)'>🔍 搜番</button>`}
         <button class="sm" onclick='subShow(${showArg})'>💬 重配中字</button>
         <button class="sm" onclick='introShow(${showArg})'>⏭️ 跳过片头</button>
       </div>
@@ -519,6 +523,14 @@ async function grabShow(show, season, sw) {
   const r = await api('/api/show/grab', {method: 'POST', body: JSON.stringify({show, season, switch_source: sw})});
   const subCnt = (r.submitted || []).length;
   toast(r.ok ? `${show} 搜片完成：新提交 ${subCnt} 条离线` : (`搜片失败：${r.error}`));
+  loadCockpit(false);
+}
+async function fillMissingShow(show, season) {
+  toast(`正在全 5 源精准补缺：${show} S${season}（中字优先+BDRip降级）...`);
+  const r = await api('/api/missing/fill', {method: 'POST', body: JSON.stringify({show, season, allow_raw_fallback: true, max_shows: 1})});
+  const subCnt = (r.submitted || []).length;
+  const fbCnt = r.fallback_raw_picks || 0;
+  toast(r.ok ? `${show} 精准补缺完成：新提交 ${subCnt} 条离线（含 BDRip 降级 ${fbCnt}）` : (`精准补缺失败：${r.error}`));
   loadCockpit(false);
 }
 async function subShow(show) {

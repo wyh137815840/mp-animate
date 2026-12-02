@@ -250,22 +250,24 @@ class MultiSourceAggregator:
             except Exception:
                 pass
 
-    def fetch_provider(self, provider: str, keyword: str) -> list[Torrent]:
+    def fetch_provider(self, provider: str, keyword: str, page: int = 1) -> list[Torrent]:
         if not keyword or not self.breaker.allow(provider):
             return []
+        if page > 1 and provider != "anime_garden":
+            return []
         try:
-            items = self._dispatch(provider, keyword)
+            items = self._dispatch(provider, keyword, page=page)
             self.breaker.record_ok(provider)
             return items
         except Exception as exc:
             self.breaker.record_failure(provider, f"{type(exc).__name__}: {exc}")
             return []
 
-    def _dispatch(self, provider: str, keyword: str) -> list[Torrent]:
+    def _dispatch(self, provider: str, keyword: str, page: int = 1) -> list[Torrent]:
         if provider == "anime_garden":
             resp = self.http.get(
                 "https://api.animes.garden/resources",
-                params={"search": keyword, "page": 1, "pageSize": 100},
+                params={"search": keyword, "page": max(1, int(page)), "pageSize": 100},
             )
             resp.raise_for_status()
             return parse_anime_garden_json(resp.json())
@@ -342,6 +344,92 @@ class MultiSourceAggregator:
                 batches.extend(self._query_parallel(tier_backup, all_kw))
                 merged = merge_torrents(batches)
         return merged
+
+    def search_missing(
+        self,
+        show: Show,
+        missing_episodes: list[int],
+        cancel: threading.Event | None = None,
+    ) -> list[Torrent]:
+        """缺集定向深度检索（突破第 1 页 100 条与一级源短路限制）：
+        - 缺 1~4 集：构造精确集号查询词（中文短名 + 罗马音 + SxxExx），并发强打全部已启用 5 源；
+        - 缺 ≥5 集或整季缺失：构造季度/合集/BDRip 查询词，对 anime_garden 深度翻页（page 1~2）+ 强打 Nyaa/DMHY/AcgnX 合集。
+        """
+        if cancel is not None and cancel.is_set():
+            return []
+
+        short_cn = (_short_keywords(show) or [show.keyword])[0]
+        aliases = _search_aliases(show)
+        romaji = next((a for a in aliases if a.isascii()), "")
+        season = int(getattr(show, "season", 0) or 1)
+        all_providers = list(self.sources)
+        batch_providers = [p for p in all_providers if p in {"anime_garden", "nyaa", "dmhy", "acgnx"}] or all_providers
+
+        tasks: list[tuple[str, str, int]] = []
+        seen_task: set[tuple[str, str, int]] = set()
+
+        def add_task(prov: str, kw: str, page: int = 1) -> None:
+            k = (prov, (kw or "").strip(), int(page))
+            if k[1] and k not in seen_task and self.breaker.allow(prov):
+                seen_task.add(k)
+                tasks.append(k)
+
+        eps = sorted({int(e) for e in (missing_episodes or []) if int(e) > 0})
+        if 1 <= len(eps) <= 4:
+            for ep in eps:
+                for p in all_providers:
+                    if p == "nyaa" and romaji:
+                        add_task(p, f"{romaji} {ep:02d}")
+                        if season >= 2:
+                            add_task(p, f"{romaji} S{season:02d}E{ep:02d}")
+                    else:
+                        add_task(p, f"{short_cn} {ep:02d}")
+                        if season >= 2 and p == "anime_garden":
+                            add_task(p, f"{short_cn} S{season:02d}E{ep:02d}")
+            # 同时补一条合集查询，防止老番单集磁力已绝种、只有整季合集存活
+            for p in batch_providers:
+                if p == "nyaa" and romaji:
+                    add_task(p, f"{romaji} BDRip")
+                else:
+                    add_task(p, f"{short_cn} 合集")
+        else:
+            # 大片缺集 / 整季缺失：深翻 anime_garden + 全 5 源合集/季度词
+            if "anime_garden" in all_providers:
+                add_task("anime_garden", show.keyword, 1)
+                add_task("anime_garden", show.keyword, 2)
+                add_task("anime_garden", f"{short_cn} 合集", 1)
+                if season >= 2:
+                    add_task("anime_garden", f"{short_cn} 第{season}季", 1)
+                    add_task("anime_garden", f"{short_cn} S{season:02d}", 1)
+            for p in all_providers:
+                if p == "anime_garden":
+                    continue
+                if p == "nyaa":
+                    if romaji:
+                        add_task(p, f"{romaji} S{season:02d}" if season >= 2 else romaji)
+                        add_task(p, f"{romaji} BDRip")
+                    else:
+                        add_task(p, show.keyword)
+                else:
+                    add_task(p, f"{short_cn} 合集")
+                    if season >= 2:
+                        add_task(p, f"{short_cn} 第{season}季")
+                    else:
+                        add_task(p, short_cn)
+
+        if not tasks:
+            return []
+        batches: list[list[Torrent]] = []
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(8, len(tasks))) as pool:
+            futs = [pool.submit(self.fetch_provider, p, kw, pg) for p, kw, pg in tasks]
+            for fut in concurrent.futures.as_completed(futs):
+                if cancel is not None and cancel.is_set():
+                    break
+                try:
+                    batches.append(fut.result())
+                except Exception:
+                    continue
+        return merge_torrents(batches)
 
     def _query_parallel(self, providers: list[str], keywords: list[str]) -> list[list[Torrent]]:
         tasks = [(p, kw) for p in providers for kw in keywords if kw and self.breaker.allow(p)]

@@ -1348,5 +1348,114 @@ class WatchStewardAndAssistantTest(unittest.TestCase):
                 svc.stop()
 
 
+class MissingEpisodeHunterTest(unittest.TestCase):
+    def test_search_missing_queries_all_five_sources_without_short_circuit(self):
+        from anime115.anime_names import Show
+
+        agg = MultiSourceAggregator(["anime_garden", "mikan", "nyaa", "acgnx", "dmhy"])
+        called: list[tuple[str, str, int]] = []
+
+        def fake_fetch(provider: str, keyword: str, page: int = 1):
+            called.append((provider, keyword, page))
+            return []
+
+        agg.fetch_provider = fake_fetch
+        try:
+            s = Show(keyword="葬送的芙莉莲", aliases=["Sousou no Frieren"], season=1)
+            agg.search_missing(s, [15, 16])
+            providers_hit = {p for p, _kw, _pg in called}
+            self.assertEqual(providers_hit, {"anime_garden", "mikan", "nyaa", "acgnx", "dmhy"})
+            self.assertTrue(any("15" in kw for _p, kw, _pg in called))
+            self.assertTrue(any("Sousou no Frieren 15" == kw for p, kw, _pg in called if p == "nyaa"))
+
+            # 大片缺集模式应触发 anime_garden 翻页 (page=2) + 全源合集词
+            called.clear()
+            s2 = Show(keyword="无职转生", aliases=["Mushoku Tensei"], season=2)
+            agg.search_missing(s2, list(range(1, 13)))
+            self.assertTrue(any(p == "anime_garden" and pg == 2 for p, _kw, pg in called))
+            self.assertTrue(any(p == "nyaa" and "BDRip" in kw for p, kw, _pg in called))
+        finally:
+            agg.close()
+
+    def test_funnel_excludes_unaired_episodes_and_merges_split_folders(self):
+        from anime115.anime_names import Show
+        from standalone.runner import AnimeService
+
+        with tempfile.TemporaryDirectory() as tmp:
+            strm_root = Path(tmp) / "media"
+            # 分裂目录场景：同番 1~4 在短名带年份目录，5~12 在长副标题目录
+            d1 = strm_root / "落第贤者的学院无双 (2026)" / "Season 01"
+            d2 = strm_root / "落第贤者的学院无双～第二次转生的S级开外挂魔术师冒险录～" / "Season 01"
+            d1.mkdir(parents=True)
+            d2.mkdir(parents=True)
+            for ep in range(1, 5):
+                (d1 / f"S01E{ep:02d} - ep{ep}.strm").write_text("http://x\n", encoding="utf-8")
+            for ep in range(5, 13):
+                (d2 / f"S01E{ep:02d} - ep{ep}.strm").write_text("http://x\n", encoding="utf-8")
+
+            # 连载番场景：总集数 12，已播 8，本地已有 1~8 -> 缺集必须为 []
+            d3 = strm_root / "女友的朋友 (2026)" / "Season 01"
+            d3.mkdir(parents=True)
+            for ep in range(1, 9):
+                (d3 / f"S01E{ep:02d} - ep{ep}.strm").write_text("http://x\n", encoding="utf-8")
+
+            cfg = ServiceConfig.load(
+                env={
+                    "ANIME115_DATA_DIR": tmp,
+                    "ANIME115_DB_PATH": str(Path(tmp) / "f.db"),
+                    "STRM_ROOT": str(strm_root),
+                }
+            )
+            svc = AnimeService(cfg)
+            try:
+                today_iso = datetime.now().strftime("%Y-%m-%d")
+                svc.store.set_kv("tmdb_season_bounds", {"day": today_iso, "seasons": {"336654|1": [12, 8]}})
+                svc.watcher.load_all = lambda _w, _c: (
+                    [
+                        Show(keyword="落第贤者的学院无双～第二次转生的S级开外挂魔术师冒险录～", season=1, tmdb_id=999001),
+                        Show(keyword="女友的朋友", season=1, tmdb_id=336654),
+                    ],
+                    [],
+                    {("落第贤者的学院无双～第二次转生的S级开外挂魔术师冒险录～", 1): 12, ("女友的朋友", 1): 12},
+                    [],
+                )
+                funnel = svc.build_subscription_funnel(ttl_seconds=0.0)
+                by_show = {r["show"]: r for r in funnel}
+                self.assertEqual(by_show["落第贤者的学院无双～第二次转生的S级开外挂魔术师冒险录～"]["owned_count"], 12)
+                self.assertEqual(by_show["落第贤者的学院无双～第二次转生的S级开外挂魔术师冒险录～"]["missing_episodes"], [])
+                self.assertEqual(by_show["女友的朋友"]["aired_total"], 8)
+                self.assertEqual(by_show["女友的朋友"]["missing_episodes"], [])
+            finally:
+                svc.stop()
+
+    def test_two_track_selection_and_false_moved_unlock(self):
+        from anime115.anime_dmhy import SearchOptions, Torrent
+        from anime115.anime_names import Show
+        from standalone.missing_hunter import select_missing_picks, unlock_false_moved_seen
+
+        now = datetime.now(timezone.utc)
+        show = Show(keyword="葬送的芙莉莲", aliases=["Sousou no Frieren"], season=1)
+        opts = SearchOptions(resolution="1080", require_sub=True, allow_batch=True, lookback_hours=100000)
+
+        # E15 有中字源，E16 只有生肉 BDRip (RAW) -> Track 1 命中中字 E15，Track 2 降级放行生肉 E16
+        t_sub15 = Torrent("[LoliHouse] 葬送的芙莉莲 / Sousou no Frieren - 15 [WebRip 1080p][简繁内封].mkv", "1" * 40, "magnet:?xt=urn:btih:" + "1" * 40, 500_000_000, now)
+        t_raw16 = Torrent("[Snow-Raws] Sousou no Frieren [16][Ma10p_1080p][BDRip][RAW].mkv", "2" * 40, "magnet:?xt=urn:btih:" + "2" * 40, 800_000_000, now)
+        picks, fb_cnt = select_missing_picks(show, [t_sub15, t_raw16], [15, 16], opts, now, allow_raw_fallback=True)
+        self.assertEqual(len(picks), 2)
+        self.assertEqual(fb_cnt, 1)
+        self.assertEqual({p.episode for p in picks}, {15, 16})
+
+        # 假已入库解锁：seen_episodes 标 moved 的 E15 解锁放行新源
+        old_ih = "9" * 40
+        seen = {
+            "hashes": {old_ih: {"status": "moved", "show": "葬送的芙莉莲", "season": 1, "episode": 15}},
+            "episodes": {"葬送的芙莉莲|1|15": old_ih},
+        }
+        unlocked = unlock_false_moved_seen(seen, "葬送的芙莉莲", 1, [15])
+        self.assertEqual(unlocked, 1)
+        self.assertNotIn("葬送的芙莉莲|1|15", seen["episodes"])
+        self.assertEqual(seen["hashes"][old_ih]["status"], "missing_retry")
+
+
 if __name__ == "__main__":
     unittest.main()

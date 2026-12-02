@@ -39,7 +39,7 @@ def main(argv: list[str] | None = None) -> int:
     run_p = sub.add_parser("run", help="单次同步运行指定作业")
     run_p.add_argument(
         "job",
-        choices=["daily", "organize", "flatten", "strm", "split", "subtitles", "intro_skip", "heal", "airing", "backup", "sync_subs"],
+        choices=["daily", "organize", "flatten", "strm", "split", "subtitles", "intro_skip", "heal", "fill_missing", "airing", "backup", "sync_subs"],
     )
     run_p.add_argument("--root", default="")
 
@@ -64,6 +64,7 @@ def main(argv: list[str] | None = None) -> int:
                 "subtitles": lambda: svc.execute_subtitles(args.root),
                 "intro_skip": lambda: svc.execute_intro_skip(args.root),
                 "heal": svc.execute_heal,
+                "fill_missing": lambda: svc.execute_fill_missing(show_filter=args.root),
                 "airing": svc.check_airing_once,
                 "backup": svc.execute_backup,
                 "sync_subs": svc.check_subscriptions_once,

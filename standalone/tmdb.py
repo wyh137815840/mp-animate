@@ -200,6 +200,37 @@ class StandaloneTmdb:
             "is_recent_or_upcoming": (today - chosen[0]).days <= 21,
         }
 
+    def season_aired_bounds(
+        self,
+        tmdb_id: int,
+        season: int,
+        moment: datetime | None = None,
+    ) -> tuple[int, int] | None:
+        """返回指定季的 (总集数, 截至今日已播集数)，按日缓存于 SQLite kv['tmdb_season_bounds']。"""
+        if not self.api_key or not tmdb_id or int(season or 0) <= 0:
+            return None
+        today = shanghai_today(moment)
+        today_str = today.isoformat()
+        cache = (self.store.get_kv("tmdb_season_bounds") if self.store else None) or {}
+        if not isinstance(cache, dict) or cache.get("day") != today_str:
+            cache = {"day": today_str, "seasons": {}}
+        seasons_map = cache.setdefault("seasons", {})
+        key = f"{int(tmdb_id)}|{int(season)}"
+        if key not in seasons_map:
+            payload = self._get(f"/3/tv/{int(tmdb_id)}/season/{int(season)}")
+            prog = progress_from_season(payload, today)
+            if prog is None:
+                seasons_map[key] = None
+            else:
+                aired = int(prog.last_aired) if prog.last_aired is not None else int(prog.episode_count)
+                seasons_map[key] = [int(prog.episode_count), aired]
+            if self.store:
+                self.store.set_kv("tmdb_season_bounds", cache)
+        val = seasons_map.get(key)
+        if isinstance(val, (list, tuple)) and len(val) >= 2:
+            return int(val[0]), int(val[1])
+        return None
+
     def bounds_factory(self, moment: datetime | None = None):
         today: date = shanghai_today(moment)
         ids: dict[str, int] = {}

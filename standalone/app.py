@@ -100,6 +100,24 @@ def create_app(config: ServiceConfig | None = None, start_loops: bool = True) ->
         limit = int((body or {}).get("limit") or 150)
         return service.execute_intro_skip(root=target, force=force, limit=limit)
 
+    @app.post("/api/missing/fill")
+    async def api_missing_fill(request: Request):
+        denied = _check_auth(request)
+        if denied is not None:
+            return denied
+        body = await request.json()
+        show = str((body or {}).get("show") or "").strip()
+        season = int((body or {}).get("season") or 0)
+        raw_fb = bool((body or {}).get("allow_raw_fallback", True))
+        max_shows = int((body or {}).get("max_shows") or 12)
+        return service.execute_fill_missing(
+            show_filter=show,
+            season_filter=season,
+            allow_raw_fallback=raw_fb,
+            max_shows=max_shows,
+            trigger="cockpit_missing",
+        )
+
     @app.post("/api/tasks/{infohash}/action")
     async def api_task_action(infohash: str, request: Request):
         denied = _check_auth(request)
@@ -166,6 +184,7 @@ def create_app(config: ServiceConfig | None = None, start_loops: bool = True) ->
             "subtitles": lambda: service.execute_subtitles(root, force=force, limit=limit),
             "intro_skip": lambda: service.execute_intro_skip(root, force=force, limit=limit),
             "heal": lambda: service.execute_heal(trigger="api"),
+            "fill_missing": lambda: service.execute_fill_missing(show_filter=root, trigger="api_fill_missing"),
             "airing": service.check_airing_once,
             "backup": service.execute_backup,
             "sync_subs": service.check_subscriptions_once,

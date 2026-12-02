@@ -320,6 +320,21 @@ ASSISTANT_TOOLS: list[dict[str, Any]] = [
     {
         "type": "function",
         "function": {
+            "name": "fill_missing_episodes",
+            "description": "启动四层缺集定向猎手：按真实缺集全 5 源深度搜片（支持解锁假已入库及 BDRip/生肉降级后自动配简中字幕），彻底补齐缺集。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "show_name": {"type": "string", "description": "可选，指定番剧名称过滤；留空则批量补齐所有缺集番剧"},
+                    "season": {"type": "integer", "description": "可选，指定季号"},
+                    "allow_raw_fallback": {"type": "boolean", "description": "中字无源时是否允许降级抓取 BDRip/生肉并自动配简中，默认 true"},
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "heal_dead_seeds",
             "description": "执行死种自愈扫描：清理 115 上 0% 超时停滞或报错的任务、拉黑旧 InfoHash 并自动换源重抓。",
             "parameters": {
@@ -442,6 +457,16 @@ class CursorStewardAssistant:
                 episode = int(args.get("episode") or 0)
                 sw = bool(args.get("switch_source", False))
                 return svc.grab_single_show(show_name, season=season, episode=episode, switch_source=sw, trigger="assistant")
+            if name == "fill_missing_episodes":
+                show_name = str(args.get("show_name") or "").strip()
+                season = int(args.get("season") or 0)
+                raw_fb = bool(args.get("allow_raw_fallback", True))
+                return svc.execute_fill_missing(
+                    show_filter=show_name,
+                    season_filter=season,
+                    allow_raw_fallback=raw_fb,
+                    trigger="assistant_missing",
+                )
             if name == "heal_dead_seeds":
                 hours = float(args.get("dead_seed_hours") or svc.cfg.dead_seed_hours)
                 ih = str(args.get("infohash") or "").strip().lower()

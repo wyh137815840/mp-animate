@@ -41,6 +41,7 @@ from .config import ServiceConfig
 from .emby import EmbyClient
 from .healer import heal_dead_seeds
 from .intro_skip import IntroSkipper
+from .missing_hunter import run_missing_hunter
 from .mp_watcher import MoviePilotClient, SubscriptionWatcher
 from .play import Direct115Resolver, build_play_url, choose_strm_template
 from .sources import MultiSourceAggregator
@@ -516,6 +517,30 @@ class AnimeService:
 
         return self._run_guarded("intro_skip", _exec)
 
+    def execute_fill_missing(
+        self,
+        *,
+        show_filter: str = "",
+        season_filter: int = 0,
+        allow_raw_fallback: bool = True,
+        max_shows: int = 12,
+        max_submit: int | None = None,
+        trigger: str = "fill_missing",
+    ) -> dict:
+        """执行缺集定向猎手：TMDB 已播校准 -> 假已入库解锁 -> 全 5 源缺集深搜 -> 中字优先/BDRip 降级 -> 115 离线提交。"""
+        def _exec() -> dict:
+            return run_missing_hunter(
+                self,
+                show_filter=show_filter,
+                season_filter=season_filter,
+                allow_raw_fallback=allow_raw_fallback,
+                max_shows=max_shows,
+                max_submit=max_submit,
+                trigger=trigger,
+            )
+
+        return self._run_guarded("fill_missing", _exec)
+
     def execute_heal(
         self,
         *,
@@ -947,20 +972,24 @@ class AnimeService:
         finally:
             session.close()
 
-    def _scan_local_strm_inventory(self) -> dict[tuple[str, int], dict]:
-        """毫秒级扫描本地 strm_root 各番各季已落盘集号集合与外挂字幕数。"""
+    def _scan_local_strm_inventory(self) -> tuple[dict[tuple[str, int], dict], list[tuple[str, str, int, set[int], int]]]:
+        """毫秒级扫描本地 strm_root 各番各季已落盘集号集合（含 .strm 与实体视频）及外挂字幕数。"""
         import re
+        from anime115.anime_names import _fold_keep
 
         inv: dict[tuple[str, int], dict] = {}
+        entries: list[tuple[str, str, int, set[int], int]] = []
         root = Path(self.cfg.strm_root)
         if not root.is_dir():
-            return inv
+            return inv, entries
         ep_re = re.compile(r"\bS(\d{1,2})E(\d{1,4})\b", re.IGNORECASE)
+        media_exts = {".strm", ".mkv", ".mp4", ".avi", ".ts", ".m2ts"}
         try:
             for show_dir in root.iterdir():
                 if not show_dir.is_dir():
                     continue
                 show_stem = _strip_year(show_dir.name)
+                folded = _fold_keep(show_stem)
                 for sub in show_dir.iterdir():
                     if not sub.is_dir():
                         continue
@@ -974,21 +1003,28 @@ class AnimeService:
                         if not f.is_file():
                             continue
                         suf = f.suffix.lower()
-                        if suf == ".strm":
+                        if suf in media_exts:
                             m_ep = ep_re.search(f.stem)
                             if m_ep:
                                 eps.add(int(m_ep.group(2)))
                         elif suf in SUBTITLE_EXTS:
                             subs += 1
-                    bucket = inv.setdefault((show_stem.lower(), s_no), {"episodes": set(), "subs": 0})
-                    bucket["episodes"].update(eps)
-                    bucket["subs"] += subs
+                    for k_name in {show_stem.lower(), folded}:
+                        if not k_name:
+                            continue
+                        bucket = inv.setdefault((k_name, s_no), {"episodes": set(), "subs": 0})
+                        bucket["episodes"].update(eps)
+                        bucket["subs"] += subs
+                    if folded:
+                        entries.append((show_stem, folded, s_no, eps, subs))
         except OSError:
             pass
-        return inv
+        return inv, entries
 
     def build_subscription_funnel(self, ttl_seconds: float = 20.0) -> list[dict]:
-        """构建订阅番剧放送周历与本地缺集漏斗（内存缓存 20s，零阻塞读取）。"""
+        """构建订阅番剧放送周历与本地缺集漏斗（别名目录聚合 + TMDB 已播集数精准校准，零阻塞读取）。"""
+        from anime115.anime_names import _fold_keep
+
         now = time.monotonic()
         if self._funnel_cache[1] and (now - self._funnel_cache[0]) < ttl_seconds:
             return self._funnel_cache[1]
@@ -998,13 +1034,24 @@ class AnimeService:
         except Exception:
             shows, caps, raw_rows = [], {}, []
 
-        inv = self._scan_local_strm_inventory()
+        inv, inv_entries = self._scan_local_strm_inventory()
         airing_kv = self.store.get_kv("tmdb_airing")
         airing_shows = (airing_kv.get("shows") if isinstance(airing_kv, dict) else {}) or {}
+        bounds_kv = self.store.get_kv("tmdb_season_bounds")
+        today_iso = datetime.now().strftime("%Y-%m-%d")
+        season_bounds = (
+            (bounds_kv.get("seasons") if isinstance(bounds_kv, dict) and bounds_kv.get("day") == today_iso else {})
+            or {}
+        )
 
-        # 若当日 TMDB 放送缓存尚未建立，后台异步预热一次，不阻塞当前请求
+        # 若当日 TMDB 放送与季已播集数缓存尚未建立，后台异步预热一次，不阻塞当前请求
         missing_tmdb = [int(s.tmdb_id) for s in shows if s.tmdb_id and str(int(s.tmdb_id)) not in airing_shows]
-        if missing_tmdb and self.tmdb.api_key and not self._airing_warming:
+        missing_bounds = [
+            (int(s.tmdb_id), int(s.season or 1))
+            for s in shows
+            if s.tmdb_id and f"{int(s.tmdb_id)}|{int(s.season or 1)}" not in season_bounds
+        ]
+        if (missing_tmdb or missing_bounds) and self.tmdb.api_key and not self._airing_warming:
             self._airing_warming = True
 
             def _warm():
@@ -1013,6 +1060,10 @@ class AnimeService:
                         if self.cancel.is_set():
                             break
                         self.tmdb.airing_meta(tid)
+                    for tid, snum in missing_bounds[:60]:
+                        if self.cancel.is_set():
+                            break
+                        self.tmdb.season_aired_bounds(tid, snum)
                     self._funnel_cache = (0.0, [])
                 finally:
                     self._airing_warming = False
@@ -1030,18 +1081,33 @@ class AnimeService:
         out: list[dict] = []
         for s in shows:
             s_no = int(s.season or 1)
-            candidates = [s.keyword.lower(), *(a.lower() for a in (s.aliases or []))]
+            raw_names = [s.keyword, *(s.aliases or []), *(getattr(s, "extra_aliases", None) or [])]
+            candidates = {n.lower() for n in raw_names if n}
+            folded_candidates = {_fold_keep(n) for n in raw_names if n and len(_fold_keep(n)) >= 3}
             owned_eps: set[int] = set()
             sub_cnt = 0
-            for c in candidates:
+            for c in candidates | folded_candidates:
                 hit = inv.get((c, s_no))
                 if hit:
                     owned_eps.update(hit["episodes"])
                     sub_cnt = max(sub_cnt, int(hit["subs"]))
+            # 合并因副标题/年份后缀导致的同番分裂目录（如 "落第贤者的学院无双 (2026)" vs "落第贤者的学院无双～..."）
+            kw_folded = _fold_keep(s.keyword)
+            if len(kw_folded) >= 4:
+                for _d_stem, d_fold, d_sn, d_eps, d_subs in inv_entries:
+                    if d_sn != s_no or not d_fold or len(d_fold) < 4:
+                        continue
+                    if d_fold == kw_folded or (
+                        (d_fold.startswith(kw_folded) or kw_folded.startswith(d_fold))
+                        and min(len(d_fold), len(kw_folded)) >= 5
+                    ):
+                        owned_eps.update(d_eps)
+                        sub_cnt = max(sub_cnt, int(d_subs))
 
             weekday = None
             air_date_str = ""
             aired_ep_hint = 0
+            future_only_hint = False
             if s.tmdb_id and str(int(s.tmdb_id)) in airing_shows:
                 entries = airing_shows.get(str(int(s.tmdb_id))) or []
                 valid_dates = []
@@ -1057,7 +1123,6 @@ class AnimeService:
                     latest = valid_dates[-1]
                     air_date_str = latest[0].isoformat()
                     weekday = latest[0].weekday()
-                    # 用已播出（<=今天）的最新一集估算应有进度
                     today_d = datetime.now().date()
                     aired_now = [x for x in valid_dates if x[0] <= today_d]
                     if aired_now:
@@ -1065,9 +1130,23 @@ class AnimeService:
                         rs, re_no = _resolve_episode(s.keyword, raw_s, s_no, raw_e, caps)
                         if rs == s_no:
                             aired_ep_hint = re_no
+                    else:
+                        future_only_hint = True
 
-            cap_val = caps.get((s.keyword, s_no)) or raw_totals.get((s.keyword.lower(), s_no)) or 0
-            upper = aired_ep_hint or cap_val or (max(owned_eps) if owned_eps else 0)
+            # 优先采用 TMDB 单季精确已播集数，彻底杜绝将未播出的未来集算成缺集
+            sb = season_bounds.get(f"{int(s.tmdb_id or 0)}|{s_no}") if s.tmdb_id else None
+            sb_total = int(sb[0]) if isinstance(sb, (list, tuple)) and len(sb) >= 2 else 0
+            sb_aired = int(sb[1]) if isinstance(sb, (list, tuple)) and len(sb) >= 2 else 0
+
+            cap_val = caps.get((s.keyword, s_no)) or raw_totals.get((s.keyword.lower(), s_no)) or sb_total or 0
+            if sb is not None:
+                upper = sb_aired
+            elif aired_ep_hint > 0:
+                upper = aired_ep_hint
+            elif future_only_hint:
+                upper = max(owned_eps) if owned_eps else 0
+            else:
+                upper = cap_val or (max(owned_eps) if owned_eps else 0)
             missing = [ep for ep in range(1, int(upper) + 1) if ep not in owned_eps] if upper > 0 else []
 
             out.append(
@@ -1076,6 +1155,7 @@ class AnimeService:
                     "season": s_no,
                     "tmdb_id": int(s.tmdb_id or 0),
                     "owned_count": len(owned_eps),
+                    "aired_total": int(upper),
                     "target_total": int(cap_val or upper or 0),
                     "missing_episodes": missing,
                     "sub_count": sub_cnt,
