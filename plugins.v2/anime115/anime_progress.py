@@ -2,7 +2,17 @@
 
 from __future__ import annotations
 
-_VERBS = {"daily": "每日", "organize": "整理", "flatten": "摊平", "strm": "strm", "split": "拆包"}
+_VERBS = {
+    "daily": "每日",
+    "organize": "整理",
+    "flatten": "摊平",
+    "strm": "strm",
+    "split": "拆包",
+    "fill_missing": "补缺",
+    "heal": "死种自愈",
+    "subtitles": "字幕补全",
+    "intro_skip": "片头跳过",
+}
 
 
 def format_state(snap: dict | None) -> str:
@@ -64,6 +74,20 @@ def _counters(data: dict) -> str:
         return f"已写 {int(data.get('written') or 0)}，跳过 {skipped}，失败 {failed}"
     if job == "flatten":
         return f"已移动 {int(data.get('moved') or 0)}，跳过 {skipped}，失败 {failed}"
+    if job == "fill_missing":
+        return (
+            f"云端自愈 {int(data.get('healed_strms') or 0)}，"
+            f"已提交 {int(data.get('submitted') or 0)}，跳过 {skipped}"
+        )
+    if job == "heal":
+        return (
+            f"死种清理 {int(data.get('dead_cleared') or 0)}，"
+            f"已重抓 {int(data.get('resubmitted') or 0)}，跳过 {skipped}"
+        )
+    if job == "subtitles":
+        return f"已补全 {int(data.get('downloaded') or 0)}，跳过 {skipped}，失败 {failed}"
+    if job == "intro_skip":
+        return f"已写入 {int(data.get('synced') or 0)}，跳过 {skipped}，失败 {failed}"
     return (
         f"排队 {int(data.get('queued') or 0)}，已提交 {int(data.get('submitted') or 0)}，"
         f"跳过 {skipped}，失败 {failed}"

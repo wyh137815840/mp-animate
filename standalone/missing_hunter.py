@@ -485,13 +485,27 @@ def run_missing_hunter(
             owned_deadline = time.monotonic() + _OWNED_CHECK_BUDGET
             owned = _OwnedIndex(session, job_cfg, deadline=owned_deadline)
 
-        for row in targets:
+        for idx_row, row in enumerate(targets, start=1):
             if service.cancel.is_set():
                 break
             sname = str(row["show"])
             snum = int(row["season"])
             miss_eps = [int(e) for e in (row.get("missing_episodes") or [])]
             show_obj = show_map.get((sname, snum)) or Show(keyword=sname, season=snum)
+            if hasattr(service, "_report"):
+                service._report(
+                    {
+                        "job": "fill_missing",
+                        "phase": "running",
+                        "dry_run": bool(job_cfg.dry_run),
+                        "index": idx_row,
+                        "total": len(targets),
+                        "current": f"{sname} S{snum:02d}",
+                        "result": f"缺 {len(miss_eps)} 集",
+                        "healed_strms": healed_strms_total,
+                        "submitted": len(candidate_picks),
+                    }
+                )
 
             # 第 0 层：云端到地自愈（115 已有片源含嵌套子目录，直接零下载补生成标准 .strm + 伴随中文字幕）
             healed_strms = 0

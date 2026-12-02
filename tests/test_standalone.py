@@ -2000,6 +2000,54 @@ class DeadHashPrefilterAndLlmFallbackTest(unittest.TestCase):
             self.assertEqual(len(requested_sub_urls), 1)
             self.assertIn("pickcode=pc_sub_sc", requested_sub_urls[0])
 
+    def test_progress_formatting_and_silent_noop_preserves_state(self):
+        """新作业类型中文进度格式化正确，且后台静默空轮询不覆盖顶部已有进度。"""
+        from anime115.anime_progress import advance
+        from standalone.runner import AnimeService
+
+        snap = advance(
+            {},
+            {
+                "job": "fill_missing",
+                "phase": "done",
+                "dry_run": False,
+                "index": 7,
+                "total": 7,
+                "healed_strms": 28,
+                "submitted": 2,
+                "skipped": 1,
+            },
+        )
+        self.assertIn("补缺 7/7", snap["progress"])
+        self.assertIn("云端自愈 28", snap["progress"])
+        self.assertIn("已提交 2", snap["progress"])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = ServiceConfig.load(env={"ANIME115_DATA_DIR": tmp})
+            svc = AnimeService(cfg)
+            svc._run_guarded(
+                "fill_missing",
+                lambda: {
+                    "ok": True,
+                    "dry_run": False,
+                    "trigger": "cockpit_missing",
+                    "scanned_shows": 3,
+                    "healed_strms": 5,
+                    "submitted": [{"show": "测试番"}],
+                    "notes": [],
+                },
+            )
+            before = svc.status_snapshot()["progress"]
+            self.assertIn("补缺 3/3", before)
+            self.assertIn("云端自愈 5", before)
+
+            # 后台静默空轮询不得把已有进度冲刷回 0/0
+            svc._run_guarded(
+                "heal",
+                lambda: {"ok": True, "dry_run": False, "trigger": "auto_healer", "checked": 0, "cleared": 0},
+            )
+            self.assertEqual(svc.status_snapshot()["progress"], before)
+
 
 if __name__ == "__main__":
     unittest.main()

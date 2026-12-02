@@ -248,11 +248,69 @@ class AnimeService:
             payload["job"] = kind
             payload["finished_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
             payload["elapsed_s"] = round(time.time() - started_wall, 2)
-            self._report({"job": kind, "phase": "done" if payload.get("ok") else "failed", "dry_run": bool(payload.get("dry_run", self.cfg.dry_run))})
-            # 后台周期性空轮询（如 airing_turbo / auto_healer）无报错且无实际产出时，不挤占 runs 历史表与 last-run.json
+            # 后台周期性空轮询（如 airing_turbo / auto_healer）无报错且无实际产出时，
+            # 既不挤占 runs 历史表，也不覆盖顶部状态栏已有进度（避免被冲成 0/0）
             if _is_silent_noop_run(payload):
                 log.info("任务 [%s/%s] 完成（耗时 %.1fs，无新产出）", kind, payload.get("trigger"), payload["elapsed_s"])
                 return payload
+            done_patch: dict = {
+                "job": kind,
+                "phase": "done" if payload.get("ok") else "failed",
+                "dry_run": bool(payload.get("dry_run", self.cfg.dry_run)),
+            }
+            if kind == "fill_missing":
+                scanned = int(payload.get("scanned_shows") or 0)
+                done_patch.update(
+                    {
+                        "index": scanned,
+                        "total": scanned,
+                        "healed_strms": int(payload.get("healed_strms") or 0),
+                        "submitted": len(payload.get("submitted") or []),
+                        "skipped": len(payload.get("notes") or []),
+                        "current": "",
+                        "result": "",
+                    }
+                )
+            elif kind == "heal":
+                checked = int(payload.get("checked") or 0)
+                done_patch.update(
+                    {
+                        "index": checked,
+                        "total": checked,
+                        "dead_cleared": int(payload.get("cleared") or payload.get("dead_found") or 0),
+                        "resubmitted": int(payload.get("resubmitted") or 0),
+                        "skipped": int(payload.get("skipped") or 0),
+                        "current": "",
+                        "result": "",
+                    }
+                )
+            elif kind == "subtitles":
+                scanned = int(payload.get("scanned") or 0)
+                done_patch.update(
+                    {
+                        "index": scanned,
+                        "total": scanned,
+                        "downloaded": int(payload.get("downloaded") or 0),
+                        "skipped": int(payload.get("skipped") or 0),
+                        "failed": int(payload.get("failed") or 0),
+                        "current": "",
+                        "result": "",
+                    }
+                )
+            elif kind == "intro_skip":
+                scanned = int(payload.get("scanned") or 0)
+                done_patch.update(
+                    {
+                        "index": scanned,
+                        "total": scanned,
+                        "synced": int(payload.get("synced") or 0),
+                        "skipped": int(payload.get("skipped") or 0),
+                        "failed": int(payload.get("failed") or 0),
+                        "current": "",
+                        "result": "",
+                    }
+                )
+            self._report(done_patch)
             summary = self.store.record_run(payload)
             summary["elapsed_s"] = payload["elapsed_s"]
             self._write_last_run_file(summary)
