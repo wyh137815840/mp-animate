@@ -126,3 +126,7 @@ python -m unittest discover -s tests
 5. **抢更跨季（M2）**：airing 抢更用 TMDB 原始季集，跨季合并/绝对集号须经 `_resolve_episode`+`season_caps` 换算后再比對 `seen_episodes` 键，否则漏抢或重复搜。
 6. **缓存失效对称（L1）**：`_CachedOrganizeSession.ensure_dir` 须同时失效自身与父级目录缓存（与 `move` 一致）。
 7. **测试环境**：DSH 工作区 python3.11 无 p115client 且 httpx 旧（`proxy=` 参数需 httpx≥0.27）；跑测试用 `/workspace/anime115-standalone/.audit-venv`（httpx 0.29）或 worker 容器（python3.12）。
+8. **双向跨季编号兼容**：
+   - 正向（TMDB 分季、字幕组连着数，如 S1=12/S2=12 但发片写 `S01E13`）：由 `_resolve_episode` + `season_caps` 换算为 `S02E01`；
+   - 反向（TMDB 单季大合集、字幕组分季编号，如《Re:0》S1=85、《租借女友》S1=60、《更衣人偶》S1=24，TMDB 不存在 S2/S3）：由 `anime_dmhy._season_mismatch` 在确认 `show.season == 1`、`bounds_of(show, 1)[0] >= 24` 且 `bounds_of(show, season) is None` 时放行 S2+ 种子，绝不误伤正常分季番。
+9. **正片准入门槛**：禁止用大体积阈值（如 150MB）充当正片判定，统一采用「语义黑名单（音乐/OST/PV/CM/广告）+ 外语字幕黑名单 + 15MB 物理防伪底线 + 整理阶段视频白名单」四维准入。

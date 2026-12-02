@@ -284,7 +284,7 @@ def select_one(
                     # 集数粘在标题末尾（如「…传说04」），按单集收。
                     stated = explicit_season(torrent.title)
                     season = stated or int(show.season or 1)
-                    if show.season and season != show.season:
+                    if _season_mismatch(show, season, options):
                         notes.append({"show": show.keyword, "title": torrent.title, "reason": "季数不对"})
                         continue
                     progress = options.bounds_of(show, season) if options.bounds_of else None
@@ -308,7 +308,7 @@ def select_one(
                         continue
                     stated = explicit_season(torrent.title)
                     season = stated or _pack_default_season(show, torrent.title)
-                    if show.season and season != show.season:
+                    if _season_mismatch(show, season, options):
                         notes.append({"show": show.keyword, "title": torrent.title, "reason": "季数不对"})
                         continue
                     pick = Pick(show.keyword, season, 0, torrent, score, pack=(0, 0))
@@ -321,7 +321,7 @@ def select_one(
             # 整包：01-12 这种。范围包要先认季，再看是不是这一季的。
             first, second = pack
             season = explicit_season(torrent.title) or _pack_default_season(show, torrent.title)
-            if show.season and season != show.season:
+            if _season_mismatch(show, season, options):
                 notes.append({"show": show.keyword, "title": torrent.title, "reason": "季数不对"})
                 continue
             progress = options.bounds_of(show, season) if options.bounds_of else None
@@ -339,7 +339,7 @@ def select_one(
                 packs[(season, first)] = pick
             continue
         season, episode = parsed
-        if show.season and season != show.season:
+        if _season_mismatch(show, season, options):
             notes.append({"show": show.keyword, "title": torrent.title, "reason": "季数不对"})
             continue
         progress = options.bounds_of(show, season) if options.bounds_of else None
@@ -432,9 +432,25 @@ _SEASON_PACK_WORDS = (
 )
 _NOT_EPISODE_PACK = re.compile(
     r"OVA|OAD|特典|剧场版|劇場版|电影版|電影版|(?:^|[\s\[【(])(?:电影|電影)(?=[\s\]】)]|$)"
-    r"|\b(?:SP|Movie|Eiga)\b|预告|預告|片頭|片尾|NCOP|NCED",
+    r"|\b(?:SP\d*|Movie|Eiga)\b|预告|預告|片頭|片尾|NCOP|NCED",
     re.IGNORECASE,
 )
+
+
+def _season_mismatch(show: Show, season: int, options: SearchOptions) -> bool:
+    """判断种子季号是否与订阅季号冲突。
+
+    兼容「TMDB 单季大合集」场景（如 Re:0 S1=85 集、租借女友 S1=60 集、更衣人偶 S1=24 集）：
+    当且仅当订阅 S1、种子为 S2+、TMDB S1 总集数 >= 24 且 TMDB 不存在该季（bounds_of(show, season) is None）时放行。
+    """
+    if not show.season or season == show.season:
+        return False
+    if show.season == 1 and season >= 2 and options.bounds_of is not None:
+        s1_bounds = options.bounds_of(show, 1)
+        if s1_bounds is not None and (s1_bounds[0] or 0) >= 24:
+            if options.bounds_of(show, season) is None:
+                return False
+    return True
 
 
 def _pack_default_season(show: Show, title: str) -> int:

@@ -1506,7 +1506,7 @@ def _task_rows(payload) -> list:
 
 
 def resolve_show_folder(names: list[str], show: str) -> tuple[str, str]:
-    """库根下优先用完全同名的剧目录。没有时，唯一的「剧名 (年份)」也可以。"""
+    """库根下优先用完全同名的剧目录；其次唯一的「剧名 (年份)」；最后唯一的去标点/引号归一化同名目录，防同名分裂。"""
     wanted = safe_dir_name(show or "") or "unknown"
     folders = [name for name in names if name]
     if wanted in folders:
@@ -1524,6 +1524,17 @@ def resolve_show_folder(names: list[str], show: str) -> tuple[str, str]:
         return years[0], ""
     if len(years) > 1:
         return "", "剧名目录不唯一"
+    # 兜底：标点/引号/全半角差异归一化（如 “” vs 「」、？ vs 空格、! vs ！！），仅在唯一命中时复用已有目录
+    wanted_fold = _fold_name(raw)
+    if len(wanted_fold) >= 4:
+        folded_hits = []
+        for name in folders:
+            matched = _SHOW_YEAR.match(name.strip())
+            stem = matched.group(1).strip() if matched else name.strip()
+            if _fold_name(stem) == wanted_fold:
+                folded_hits.append(name)
+        if len(folded_hits) == 1:
+            return folded_hits[0], ""
     return wanted, ""
 
 
@@ -2490,7 +2501,8 @@ _EXTRA_SUBDIR_RE = re.compile(
     r"extra|extras|bonus|ova|oad|scans?|cds?|soundtrack|ost|特典|映像特典|故事板|storyboard.*)$",
     re.IGNORECASE,
 )
-_RECAP_DECIMAL_EP_RE = re.compile(r"(?:[\[【\s\-_])0?\d{1,2}\.5(?=[\]】\s\-_.]|$)")
+# 匹配 07.5 / 12.5 等半集总集篇，但排除连字符接英文词的片名（如 2.5-jigen no Ririsa）
+_RECAP_DECIMAL_EP_RE = re.compile(r"(?:[\[【\s\-_])0?(\d{1,2})\.5(?=[\]】\s_.]|-(?![A-Za-z])|$)")
 
 
 def _in_extra_subdir(node: Node, pack_root: str) -> bool:
@@ -2510,8 +2522,12 @@ def _is_extra_video(name: str) -> bool:
     text = name or ""
     if re.search(r"故事板|storyboard", text, re.IGNORECASE):
         return True
-    if _RECAP_DECIMAL_EP_RE.search(text):
-        return True
+    recap_m = _RECAP_DECIMAL_EP_RE.search(text)
+    if recap_m:
+        parsed_ep = parse_episode(text)
+        # 若文件名本身已解析出正常整数集号且与小数前缀不同（如剧名含 2.5 次元、集号为 19），不是 .5 总集篇
+        if not parsed_ep or int(parsed_ep[1]) == int(recap_m.group(1)):
+            return True
     # Mini/SP 的编号是特别篇编号，不能与正片同号合并成“另一版本”。
     special = re.search(r"(?<![A-Za-z])(?:Mini|SP)[ _-]*[\[【]?\d+", text, re.IGNORECASE)
     if special:

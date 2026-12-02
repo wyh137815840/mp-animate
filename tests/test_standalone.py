@@ -1585,5 +1585,69 @@ class FourDimAdmissionGateTest(unittest.TestCase):
             self.assertEqual(cfg_loaded.min_episode_mb, 42)
 
 
+class ParsingAndMegaSeasonFixTest(unittest.TestCase):
+    def test_2_5_jigen_not_treated_as_half_recap_and_real_recap_still_blocked(self):
+        from anime115.anime_jobs import _is_extra_video
+
+        self.assertFalse(_is_extra_video("[LoliHouse] 2.5-jigen no Ririsa - 19 [WebRip 1080p HEVC-10bit AAC].mkv"))
+        self.assertFalse(_is_extra_video("[LoliHouse] 2.5次元的诱惑 / 2.5-jigen no Ririsa - 15 [WebRip 1080p].mkv"))
+        self.assertTrue(_is_extra_video("[LoliHouse] TenPuru - 07.5 [WebRip 1080p].mkv"))
+        self.assertTrue(_is_extra_video("[Nekomoe] Show [12.5][1080p].mkv"))
+
+    def test_sp2_special_pack_rejected_and_resolve_show_folder_reuses_punctuation_variant(self):
+        from anime115.anime_dmhy import SearchOptions, Torrent, select_one
+        from anime115.anime_jobs import resolve_show_folder
+        from anime115.anime_names import Show
+
+        now = datetime.now(timezone.utc)
+        opts = SearchOptions(resolution="1080", require_sub=True, allow_batch=True, lookback_hours=100000)
+        s = Show(keyword="五等分的新娘", aliases=["Go-Toubun no Hanayome"], season=1)
+        sp2 = Torrent("[星空字幕组&VCB-Studio] 五等分的新娘＊ / Go-Toubun no Hanayome SP2 10-bit 1080p HEVC BDRip [Fin]", "1" * 40, "magnet:?xt=urn:btih:" + "1" * 40, 4 * 1024 ** 3, now)
+        picks, _ = select_one(s, [sp2], opts, now)
+        self.assertEqual(picks, [])
+
+        # 引号/全半角标点差异应唯一复用已有目录，不再分裂新目录
+        folder1, err1 = resolve_show_folder(["想结束这场「我爱你」的游戏 (2026)", "其他番"], "想结束这场“我爱你”的游戏")
+        self.assertEqual(err1, "")
+        self.assertEqual(folder1, "想结束这场「我爱你」的游戏 (2026)")
+
+        folder2, err2 = resolve_show_folder(["男女之间存在纯友情吗？（不，不存在！！）"], "男女之间存在纯友情吗 （不，不存在!）")
+        self.assertEqual(err2, "")
+        self.assertEqual(folder2, "男女之间存在纯友情吗？（不，不存在！！）")
+
+    def test_tmdb_single_season_mega_bundled_allows_s2_s3_without_breaking_normal_multiseason(self):
+        from anime115.anime_dmhy import SearchOptions, Torrent, select_one
+        from anime115.anime_names import Show
+
+        now = datetime.now(timezone.utc)
+        # Re:0 / 租借女友：TMDB 只有 S1 (60集)，没有 S2/S3 (bounds_of 返回 None)
+        s_mega = Show(keyword="租借女友", aliases=["Kanojo, Okarishimasu"], season=1)
+        opts_mega = SearchOptions(
+            resolution="1080",
+            require_sub=True,
+            allow_batch=True,
+            lookback_hours=100000,
+            bounds_of=lambda _sh, sn: (60, 60) if sn == 1 else None,
+        )
+        t_s3 = Torrent("[LoliHouse] 租借女友 第三季 / Kanojo, Okarishimasu S03 - 05 [WebRip 1080p][简繁内封].mkv", "a" * 40, "magnet:?xt=urn:btih:" + "a" * 40, 400 * 1024 * 1024, now)
+        picks_mega, _ = select_one(s_mega, [t_s3], opts_mega, now)
+        self.assertEqual(len(picks_mega), 1)
+        self.assertEqual((picks_mega[0].season, picks_mega[0].episode), (3, 5))
+
+        # 正常多季番（异世界魔王 S1=12, S2=10）：订阅 S1 时绝不能收 S2
+        s_normal = Show(keyword="异世界魔王", season=1)
+        opts_normal = SearchOptions(
+            resolution="1080",
+            require_sub=True,
+            allow_batch=True,
+            lookback_hours=100000,
+            bounds_of=lambda _sh, sn: (12, 12) if sn == 1 else ((10, 10) if sn == 2 else None),
+        )
+        t_normal_s2 = Torrent("[LoliHouse] 异世界魔王 S02 - 05 [WebRip 1080p][简繁内封].mkv", "b" * 40, "magnet:?xt=urn:btih:" + "b" * 40, 400 * 1024 * 1024, now)
+        picks_normal, notes_normal = select_one(s_normal, [t_normal_s2], opts_normal, now)
+        self.assertEqual(picks_normal, [])
+        self.assertEqual(notes_normal[0]["reason"], "季数不对")
+
+
 if __name__ == "__main__":
     unittest.main()
