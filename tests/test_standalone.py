@@ -2374,6 +2374,33 @@ class DeadHashPrefilterAndLlmFallbackTest(unittest.TestCase):
             self.assertEqual(calls["n"], 1)
             tmdb.close()
 
+    def test_short_keywords_ascii_guard_s01_deep_search_and_double_integral_s2(self):
+        """禁止把 Re：xxx 切成 2 字母泛词 'Re'；S01 大缺口自动追加 S01/第一季 搜词；∬ 识别为第 2 季。"""
+        from anime115.anime_names import Show, explicit_season, parse_episode
+        from standalone.sources import MultiSourceAggregator, _short_keywords
+
+        # 1) _short_keywords 绝不输出 'Re'，转而提取有效中文副标题
+        re0 = Show(keyword="Re：从零开始的异世界生活", aliases=["Re:Zero"], season=1)
+        shorts = _short_keywords(re0)
+        self.assertNotIn("Re", shorts)
+        self.assertIn("从零开始的异世界生活", shorts)
+
+        # 2) search_missing 大缺口模式对 season==1 自动拼接 S01 与 第一季
+        agg = MultiSourceAggregator(sources=["anime_garden", "acgnx"])
+        recorded: list[tuple[str, str, int]] = []
+        agg.fetch_provider = lambda p, kw, page=1: (recorded.append((p, kw, page)) or [])
+        agg.search_missing(re0, list(range(1, 25)))
+        kws = {kw for _, kw, _ in recorded}
+        self.assertIn("从零开始的异世界生活 S01", kws)
+        self.assertIn("从零开始的异世界生活 第一季", kws)
+        self.assertIn("Re:Zero S01", kws)
+        agg.close()
+
+        # 3) 五等分的新娘 ∬ 必须识别为第 2 季
+        t_s2 = "[NC-Raws] 五等分的新娘 ∬ / Go-Toubun no Hanayome ∬ - 04 [WEB][1080p][CHS]"
+        self.assertEqual(explicit_season(t_s2), 2)
+        self.assertEqual(parse_episode(t_s2), (2, 4))
+
 
 if __name__ == "__main__":
     unittest.main()

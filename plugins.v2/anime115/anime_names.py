@@ -340,6 +340,8 @@ def _seasons_in_text(text: str) -> set[int]:
         prefix = text[:matched.start(1)]
         if not _ROMAN_NON_SEASON_PREFIX.search(prefix):
             found.add(_ROMAN_SEASON_MAP[matched.group(1)])
+    if "∬" in text:
+        found.add(2)
     found.discard(0)
     return found
 
@@ -399,6 +401,8 @@ def explicit_season(title: str) -> int | None:
         prefix = text[:roman.start(1)]
         if not _ROMAN_NON_SEASON_PREFIX.search(prefix):
             return _ROMAN_SEASON_MAP[roman.group(1)]
+    if "∬" in text:
+        return 2
     return None
 
 

@@ -404,29 +404,32 @@ class MultiSourceAggregator:
                 else:
                     add_task(p, f"{short_cn} 合集")
         else:
-            # 大片缺集 / 整季缺失：深翻 anime_garden + 全 5 源合集/季度词
+            # 大片缺集 / 整季缺失：深翻 anime_garden + 全 5 源合集/季度词（含 S01 / 第一季，防续作刷屏淹没老番第 1 季）
+            cn_season_word = {1: "第一季", 2: "第二季", 3: "第三季", 4: "第四季", 5: "第五季"}.get(season, f"第{season}季")
             if "anime_garden" in all_providers:
                 add_task("anime_garden", show.keyword, 1)
                 add_task("anime_garden", show.keyword, 2)
                 add_task("anime_garden", f"{short_cn} 合集", 1)
-                if season >= 2:
-                    add_task("anime_garden", f"{short_cn} 第{season}季", 1)
-                    add_task("anime_garden", f"{short_cn} S{season:02d}", 1)
+                add_task("anime_garden", f"{short_cn} S{season:02d}", 1)
+                add_task("anime_garden", f"{short_cn} {cn_season_word}", 1)
+                if romaji:
+                    add_task("anime_garden", f"{romaji} S{season:02d}", 1)
             for p in all_providers:
                 if p == "anime_garden":
                     continue
                 if p == "nyaa":
                     if romaji:
-                        add_task(p, f"{romaji} S{season:02d}" if season >= 2 else romaji)
+                        add_task(p, f"{romaji} S{season:02d}")
                         add_task(p, f"{romaji} BDRip")
                     else:
                         add_task(p, show.keyword)
                 else:
                     add_task(p, f"{short_cn} 合集")
-                    if season >= 2:
-                        add_task(p, f"{short_cn} 第{season}季")
+                    add_task(p, f"{short_cn} {cn_season_word}")
+                    if season == 1:
+                        add_task(p, f"{short_cn} S01")
                     else:
-                        add_task(p, short_cn)
+                        add_task(p, f"{short_cn} 第{season}季")
 
         if not tasks:
             return []
@@ -465,12 +468,21 @@ def _short_keywords(show: Show) -> list[str]:
     keyword = (getattr(show, "keyword", "") or "").strip()
     if not keyword:
         return []
+    strip_chars = "\u300c\u300d\u300e\u300f\"\u2018\u2019\u201c\u201d\uff08\uff09()【】[] "
     heads = []
     for sep in ("，", ",", "（", "(", "「", "『", "/", "：", ":", "～", "~", " ", "\t"):
-        head = keyword.split(sep)[0].strip()
-        head = head.strip("\u300c\u300d\u300e\u300f\"\u2018\u2019\u201c\u201d\uff08\uff09()【】[] ")
-        if len(head) >= 2 and head != keyword and head not in heads:
-            heads.append(head)
+        if sep not in keyword:
+            continue
+        parts = keyword.split(sep, 1)
+        head = parts[0].strip().strip(strip_chars)
+        # 禁止把 "Re：从零开始的异世界生活" / "Dr. Stone" 切成 2-3 字母泛词 "Re" / "Dr"
+        if head and head != keyword and not (head.isascii() and len(head) < 4) and len(head) >= 2:
+            if head not in heads:
+                heads.append(head)
+        elif head.isascii() and len(head) < 4 and len(parts) > 1 and sep in ("：", ":"):
+            tail = parts[1].strip().strip(strip_chars)
+            if len(tail) >= 3 and tail != keyword and tail not in heads:
+                heads.append(tail)
     heads.sort(key=len)
     return heads[:2]
 
