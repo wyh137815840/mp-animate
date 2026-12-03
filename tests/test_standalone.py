@@ -2336,6 +2336,44 @@ class DeadHashPrefilterAndLlmFallbackTest(unittest.TestCase):
         self.assertEqual((d_single["season"], d_single["episode"]), (1, 85))
         self.assertTrue(d_single["dest_dir"].endswith("/Season 01"))
 
+    def test_standalone_s2_parse_episode_and_tmdb_id_auto_lookup(self):
+        """独立季号 S2 [01] / S2][03] 不得被 parse_episode 误判为第 1 季；tmdb=None 订阅支持自动反查并缓存 TMDB ID。"""
+        from anime115.anime_names import Show, parse_episode
+        from standalone.tmdb import StandaloneTmdb
+
+        # 1) S2 [01] 与 S2][03] 必须精确识别为第 2 季，绝不污染 S01 选片
+        self.assertEqual(
+            parse_episode("[桜都字幕组] 想要成为影之实力者！ S2 / Kage no Jitsuryokusha ni Naritakute! S2 [01][1080p]"),
+            (2, 1),
+        )
+        self.assertEqual(
+            parse_episode("【喵萌奶茶屋】★01月新番★[五等分的新娘∬/五等分的花嫁∬/Go-toubun no Hanayome S2][03][1080p]"),
+            (2, 3),
+        )
+        # 2) 不误伤正常 S01E05 与不含独立季号的 [01]
+        self.assertEqual(parse_episode("[LoliHouse] Some Anime - 05 [1080p ASS]"), (1, 5))
+        self.assertEqual(parse_episode("[DBD-Raws][Oshi no Ko S2][04][1080P].mkv"), (2, 4))
+
+        # 3) tmdb=None 订阅自动反查并缓存
+        with tempfile.TemporaryDirectory() as tmp:
+            store = StateStore(Path(tmp) / "tmdb_id.db")
+            tmdb = StandaloneTmdb(api_key="test-key", store=store)
+            calls = {"n": 0}
+
+            def fake_get(path, query=None):
+                calls["n"] += 1
+                if path == "/3/search/tv":
+                    return {"results": [{"id": 299999, "name": "你好，我是受心上人所托来做恋爱药的魔女"}]}
+                return None
+
+            tmdb._get = fake_get
+            sh = Show(keyword="你好，我是受心上人所托来做恋爱药的魔女。", season=1, tmdb_id=None)
+            self.assertEqual(tmdb.resolve_id_cached(sh), 299999)
+            # 二次调用命中 SQLite 缓存，不发 HTTP 请求
+            self.assertEqual(tmdb.resolve_id_cached(sh), 299999)
+            self.assertEqual(calls["n"], 1)
+            tmdb.close()
+
 
 if __name__ == "__main__":
     unittest.main()

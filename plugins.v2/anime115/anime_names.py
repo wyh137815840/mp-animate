@@ -230,6 +230,8 @@ _S_SEASON_EPISODE = re.compile(r"(?<![0-9A-Za-z])S(\d{1,2})\s*[-–~]\s*(\d{1,3}
 # 仅认大写 II/III/IV（排除易误判的 I/V/X），且前面不能紧跟 OVA/Part/Vol 等非季词。
 _ROMAN_SEASON_MAP = {"II": 2, "III": 3, "IV": 4}
 _SEASON_ROMAN = re.compile(r"(?<![A-Za-z0-9])(II|III|IV)(?![A-Za-z0-9])")
+# 独立季号标记：如 `S2 [01]`、`S2][03]`、`S02 / 05`（前后均排除字母数字，不撞 S01E01 / S10bit / ASS）。
+_SEASON_S_STANDALONE = re.compile(r"(?<![0-9A-Za-z])s(0?[1-9]|1[0-9])(?![0-9A-Za-z])", re.IGNORECASE)
 _ROMAN_NON_SEASON_PREFIX = re.compile(
     r"(?:ova|oad|sp|vol\.?|volume|part|act|chapter|ep(?:isode)?|bd|disc|disk|type|ver\.?|mk|mark)\s*[-–.]?\s*$",
     re.IGNORECASE,
@@ -331,6 +333,8 @@ def _seasons_in_text(text: str) -> set[int]:
     for matched in _SEASON_EN.finditer(text):
         found.add(int(matched.group(1) or matched.group(2)))
     for matched in _S_SEASON_EPISODE.finditer(text):
+        found.add(int(matched.group(1)))
+    for matched in _SEASON_S_STANDALONE.finditer(text):
         found.add(int(matched.group(1)))
     for matched in _SEASON_ROMAN.finditer(text):
         prefix = text[:matched.start(1)]

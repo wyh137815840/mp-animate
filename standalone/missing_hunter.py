@@ -419,9 +419,12 @@ def run_missing_hunter(
             continue
         if season_filter and int(s.season or 1) != int(season_filter):
             continue
-        if s.tmdb_id and service.tmdb.api_key:
+        if service.tmdb.api_key:
             try:
-                service.tmdb.season_aired_bounds(int(s.tmdb_id), int(s.season or 1), moment)
+                tid = int(s.tmdb_id or 0) or service.tmdb.resolve_id_cached(s)
+                if tid:
+                    s.tmdb_id = tid
+                    service.tmdb.season_aired_bounds(tid, int(s.season or 1), moment)
             except Exception:
                 pass
 

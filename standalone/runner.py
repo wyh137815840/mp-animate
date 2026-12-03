@@ -1162,6 +1162,19 @@ class AnimeService:
             (bounds_kv.get("seasons") if isinstance(bounds_kv, dict) and bounds_kv.get("day") == today_iso else {})
             or {}
         )
+        resolved_kv = self.store.get_kv("tmdb_resolved_ids")
+        resolved_ids = (resolved_kv.get("ids") if isinstance(resolved_kv, dict) else {}) or {}
+
+        # 为缺少 tmdb_id 的订阅补上已缓存的反查 TMDB ID，杜绝未播出新番误报缺集
+        unresolved_shows: list[Show] = []
+        for s in shows:
+            if not s.tmdb_id:
+                kw = (s.keyword or "").strip()
+                if kw in resolved_ids:
+                    if int(resolved_ids.get(kw) or 0) > 0:
+                        s.tmdb_id = int(resolved_ids[kw])
+                elif kw:
+                    unresolved_shows.append(s)
 
         # 若当日 TMDB 放送与季已播集数缓存尚未建立，后台异步预热一次，不阻塞当前请求
         missing_tmdb = [int(s.tmdb_id) for s in shows if s.tmdb_id and str(int(s.tmdb_id)) not in airing_shows]
@@ -1170,11 +1183,18 @@ class AnimeService:
             for s in shows
             if s.tmdb_id and f"{int(s.tmdb_id)}|{int(s.season or 1)}" not in season_bounds
         ]
-        if (missing_tmdb or missing_bounds) and self.tmdb.api_key and not self._airing_warming:
+        if (unresolved_shows or missing_tmdb or missing_bounds) and self.tmdb.api_key and not self._airing_warming:
             self._airing_warming = True
 
             def _warm():
                 try:
+                    for s_u in unresolved_shows[:15]:
+                        if self.cancel.is_set():
+                            break
+                        tid = self.tmdb.resolve_id_cached(s_u)
+                        if tid > 0:
+                            self.tmdb.airing_meta(tid)
+                            self.tmdb.season_aired_bounds(tid, int(s_u.season or 1))
                     for tid in missing_tmdb[:40]:
                         if self.cancel.is_set():
                             break

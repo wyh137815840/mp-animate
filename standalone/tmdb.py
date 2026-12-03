@@ -81,6 +81,37 @@ class StandaloneTmdb:
             self._genre_cache[tmdb_id] = genre_ids_in(payload) if payload is not None else None
         return self._genre_cache[tmdb_id]
 
+    def resolve_id_cached(self, show: Show) -> int:
+        """为缺少 tmdb_id 的订阅自动按标题反查 TMDB TV ID，并按周缓存于 SQLite kv['tmdb_resolved_ids']。"""
+        if show is None:
+            return 0
+        if getattr(show, "tmdb_id", None):
+            return int(show.tmdb_id)
+        if not self.api_key or not (show.keyword or "").strip():
+            return 0
+        week_key = datetime.now().strftime("%Y-W%W")
+        cache = (self.store.get_kv("tmdb_resolved_ids") if self.store else None) or {}
+        if not isinstance(cache, dict) or cache.get("week") != week_key:
+            cache = {"week": week_key, "ids": {}}
+        ids_map = cache.setdefault("ids", {})
+        key = show.keyword.strip()
+        if key not in ids_map:
+            # 去掉中文句号/全角标点提高 TMDB 搜索命中率
+            clean_kw = key.rstrip("。！？!? ")
+            probe_show = Show(
+                keyword=clean_kw or key,
+                aliases=list(dict.fromkeys([key, *(show.aliases or ())])),
+                season=show.season,
+            )
+            found = resolve_tv_id(
+                probe_show,
+                lambda q: (self._get("/3/search/tv", {"query": q}) or {}).get("results") or [],
+            )
+            ids_map[key] = int(found or 0)
+            if self.store:
+                self.store.set_kv("tmdb_resolved_ids", cache)
+        return int(ids_map.get(key) or 0)
+
     def aliases_of(self, show: Show) -> list[str]:
         if not self.api_key or show is None or not getattr(show, "tmdb_id", None):
             return []
