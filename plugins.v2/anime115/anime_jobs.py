@@ -1552,14 +1552,20 @@ def resolve_show_folder(names: list[str], show: str) -> tuple[str, str]:
         return years[0], ""
     if len(years) > 1:
         return "", "剧名目录不唯一"
-    # 兜底：标点/引号/全半角差异归一化（如 “” vs 「」、？ vs 空格、! vs ！！），仅在唯一命中时复用已有目录
+    # 兜底：标点/引号/全半角差异归一化（如 “” vs 「」、？ vs 空格、! vs ！！），以及中英双语后缀目录
+    # （如 "神之塔 -Tower of God (2020)" 对 "神之塔"），仅在唯一命中时复用已有目录
     wanted_fold = _fold_name(raw)
-    if len(wanted_fold) >= 4:
+    if len(wanted_fold) >= 2:
         folded_hits = []
+        bilingual_re = re.compile(r"\s*[-–—/|]\s*(?=[A-Za-z])")
         for name in folders:
             matched = _SHOW_YEAR.match(name.strip())
             stem = matched.group(1).strip() if matched else name.strip()
-            if _fold_name(stem) == wanted_fold:
+            if len(wanted_fold) >= 4 and _fold_name(stem) == wanted_fold:
+                folded_hits.append(name)
+                continue
+            parts = bilingual_re.split(stem, maxsplit=1)
+            if len(parts) == 2 and _fold_name(parts[0]) == wanted_fold:
                 folded_hits.append(name)
         if len(folded_hits) == 1:
             return folded_hits[0], ""
@@ -2750,6 +2756,13 @@ def _pack_series_labels(name: str) -> list[str]:
             continue
         labels.append(segment)
     cleaned = _PACK_TAGS.sub(" ", body)
+    # 欧美 Scene/BDRip 点分隔命名（如 Mob.Psycho.100.S01E01.REPACK.1080p.BluRay.x265-Legion.mkv）：
+    # SxxExx 之前即为完整剧名，避免把后面的无括号编码/封装参数拼接进 label 导致整包误拒为「不止一个视频」。
+    scene_split = re.split(r"(?i)(?:^|[\s._-])s\d{1,2}e\d{1,3}(?:$|[\s._-])", cleaned, maxsplit=1)
+    if len(scene_split) == 2:
+        scene_head = " ".join(re.sub(r"[._]+", " ", scene_split[0]).split())
+        if len(scene_head) >= 2 and scene_head not in labels:
+            labels.append(scene_head)
     cleaned = re.sub(r"(?i)\b(?:s\d{1,2}e\d{1,3}|ep?(?:isode)?\s*\d{1,3}|ova\d*|oad|sp\d*|mini)\b", " ", cleaned)
     cleaned = re.sub(r"(?i)\s+end\b", " ", cleaned)
     cleaned = re.sub(r"(?i)\s+s\d{1,2}\b", " ", cleaned)

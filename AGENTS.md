@@ -131,3 +131,7 @@ python -m unittest discover -s tests
    - 反向（TMDB 单季大合集、字幕组分季编号，如《Re:0》S1=85、《租借女友》S1=60、《更衣人偶》S1=24，TMDB 不存在 S2/S3 且 `season_caps` 未拆分该季）：由 `anime_dmhy._season_mismatch` 在确认 `show.season == 1`、`season not in season_caps`、`bounds_of(show, 1)[0] >= 24` 且 `bounds_of(show, season) is None` 时放行 S2+ 种子，绝不误伤正常分季番。
 9. **正片准入门槛**：禁止用大体积阈值（如 150MB）充当正片判定，统一采用「语义黑名单（音乐/OST/PV/CM/广告）+ 外语字幕黑名单 + 15MB 物理防伪底线 + 整理阶段视频白名单」四维准入。
 10. **云端到地自愈（`missing_hunter` 第 0 层）**：在 5 源搜片前优先扫描 115 `/动漫` 对应番剧的 `Season XX`（含最大深度 3 的未展平合集子目录，跳过 PV/特典/Scans/Fonts），对「115 已有但本地缺 `.strm`」的正片自动补生成标准 `.strm` 与简体优先伴随外挂字幕（绝不覆盖已有文件）并刷新 Emby，彻底消除“115库里已有这一集”导致的假缺集死循环。
+11. **欧美 Scene/BDRip 点分隔整季包拆包**：`_pack_series_labels` 必须提取 `SxxExx` 之前的点/下划线归一化剧名前缀（如 `Mob.Psycho.100.S01E01.REPACK.1080p.BluRay.x265-Legion.mkv` → `Mob Psycho 100`），避免无括号的技术参数粘连在剧名上导致 `_pack_items` 误拒并回退报错 `不止一个视频`。
+12. **静默空轮询进度回滚**：`_run_guarded` 在执行前必须快照 `prev_progress`；凡命中 `_is_silent_noop_run`（`airing_turbo`/`auto_healer`/`auto_missing` 无产出）提前返回时，必须将 `self._progress` 与 SQLite `kv["progress"]` 还原为 `prev_progress`，严禁中途上报的 `phase="running"` 残留在顶部状态栏造成“假进行中”。
+13. **中英双语连写目录防分裂与短标题兼容**：像 `神之塔 -Tower of God (2020)` 这类 2–3 字短中文名 + 英文后缀的目录，`resolve_show_folder` 与 `_scan_local_strm_inventory` 均需按 `\s*[-–—/|]\s*(?=[A-Za-z])` 拆分双语段匹配，避免因 `len >= 4` 门槛导致漏斗漏计或云端自愈新建重复目录。
+14. **后台缺集轮转与 AI 管家防误判**：后台缺集猎手必须走 Round-Robin（按 `missing_hunt_history.ts` 最久未补优先）+ 自适应双速（积压期 30 分钟/8 部，常态 2 小时/6 部），禁止只按缺集最少截断导致大缺口番永久饿死；AI 管家对话必须注入实时全库订阅清单与动漫片名防误判声明（防《我心里危险的东西》等片名触发安全护栏误报）。

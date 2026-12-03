@@ -243,15 +243,23 @@ class AnimeService:
         if not acquired:
             return {"ok": False, "error": "已有任务在运行", "job": kind}
         started_wall = time.time()
+        prev_progress = dict(self._progress or {})
         try:
             log.info("任务 [%s] 开始", kind)
             payload = fn()
             payload["job"] = kind
             payload["finished_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
             payload["elapsed_s"] = round(time.time() - started_wall, 2)
-            # 后台周期性空轮询（如 airing_turbo / auto_healer）无报错且无实际产出时，
-            # 既不挤占 runs 历史表，也不覆盖顶部状态栏已有进度（避免被冲成 0/0）
+            # 后台周期性空轮询（如 airing_turbo / auto_healer / auto_missing）无报错且无实际产出时，
+            # 既不挤占 runs 历史表，也把中途被改成 running 的状态栏原样还原（防止卡在「状态：进行中」）
             if _is_silent_noop_run(payload):
+                if prev_progress.get("phase") == "running":
+                    prev_progress = advance(prev_progress, {"phase": "done"})
+                self._progress = prev_progress
+                try:
+                    self.store.set_kv("progress", self._progress)
+                except Exception:
+                    pass
                 log.info("任务 [%s/%s] 完成（耗时 %.1fs，无新产出）", kind, payload.get("trigger"), payload["elapsed_s"])
                 return payload
             done_patch: dict = {
@@ -1103,6 +1111,16 @@ class AnimeService:
                         bucket = inv.setdefault((k_name, s_no), {"episodes": set(), "subs": 0})
                         bucket["episodes"].update(eps)
                         bucket["subs"] += subs
+                    # 兼容中英双语连写目录名（如 "神之塔 -Tower of God (2020)"），将双语两段分别建索引防漏计
+                    bi_parts = re.split(r"\s*[-–—/|]\s*(?=[A-Za-z])", show_stem, maxsplit=1)
+                    if len(bi_parts) == 2:
+                        for part in bi_parts:
+                            pf = _fold_keep(part)
+                            for k_name in {part.strip().lower(), pf}:
+                                if k_name and len(k_name) >= 2:
+                                    bucket = inv.setdefault((k_name, s_no), {"episodes": set(), "subs": 0})
+                                    bucket["episodes"].update(eps)
+                                    bucket["subs"] += subs
                     if folded:
                         entries.append((show_stem, folded, s_no, eps, subs))
         except OSError:

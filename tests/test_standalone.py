@@ -2149,6 +2149,71 @@ class DeadHashPrefilterAndLlmFallbackTest(unittest.TestCase):
             svc._funnel_cache = (0.0, [])
             self.assertEqual(svc._next_missing_hunt_plan(), (6, 7200))
 
+    def test_scene_pack_unpack_silent_noop_rollback_and_bilingual_folder_merge(self):
+        """回归三大线上异常：
+        1. 欧美 Scene 点分隔整季包（Mob.Psycho.100.S01E01.REPACK...mkv）正确拆包而非报错「不止一个视频」；
+        2. 静默空轮询（airing_turbo）中途上报 running 后，结束时必须还原旧进度而非卡在「状态：进行中」；
+        3. 短中文名匹配中英双语连写目录（神之塔 -> 神之塔 -Tower of God (2020)），目录复用与漏斗计集均不分裂。
+        """
+        from anime115.anime_jobs import Node, _decide_move, resolve_show_folder
+        from anime115.anime_names import Show
+        from standalone.runner import AnimeService
+
+        # 1) Scene 点分隔命名整季包
+        pack_name = "[Legion] Mob Psycho 100 Season 1 v2 (BD 1080p HEVC 10-bit Opus)"
+        files = [
+            Node(
+                f"/inbox/{pack_name}/Mob.Psycho.100.S01E{ep:02d}.REPACK.1080p.BluRay.Dual-Audio.Opus.2.0.x265-Legion.mkv",
+                f"Mob.Psycho.100.S01E{ep:02d}.REPACK.1080p.BluRay.Dual-Audio.Opus.2.0.x265-Legion.mkv",
+                False,
+                800 * 1024 * 1024,
+            )
+            for ep in range(1, 13)
+        ]
+        task = {"infohash": "a" * 40, "show": "灵能百分百", "season": 1, "episode": 0, "title": pack_name}
+        decision = _decide_move(task, files, "/动漫", pack_name, {("灵能百分百", 1): 12})
+        self.assertEqual(decision["action"], "move")
+        self.assertEqual(decision["pack_episodes"], 12)
+
+        # 2) 双语连写目录复用（resolve_show_folder）
+        folder, why = resolve_show_folder(["神之塔 -Tower of God (2020)", "其他番"], "神之塔")
+        self.assertEqual(folder, "神之塔 -Tower of God (2020)")
+        self.assertEqual(why, "")
+
+        # 3) 漏斗中英双语目录统计 + 静默空轮询中途上报 running 后的状态回滚
+        with tempfile.TemporaryDirectory() as tmp:
+            strm_root = Path(tmp) / "media"
+            s2_dir = strm_root / "神之塔 -Tower of God (2020)" / "Season 02"
+            s2_dir.mkdir(parents=True, exist_ok=True)
+            for ep in range(1, 4):
+                (s2_dir / f"神之塔 - S02E{ep:02d}.strm").write_text("http://x\n", encoding="utf-8")
+
+            cfg = ServiceConfig.load(env={"ANIME115_DATA_DIR": tmp, "STRM_ROOT": str(strm_root)})
+            svc = AnimeService(cfg)
+            svc.watcher.load_all = lambda *_a, **_kw: ([Show(keyword="神之塔", season=2)], [], {("神之塔", 2): 3}, [])
+            funnel = svc.build_subscription_funnel(ttl_seconds=0.0)
+            self.assertEqual(funnel[0]["owned_count"], 3)
+            self.assertEqual(funnel[0]["missing_episodes"], [])
+
+            # 先产生一个正常已完成的状态
+            svc._run_guarded(
+                "fill_missing",
+                lambda: {"ok": True, "dry_run": False, "trigger": "cockpit_missing", "scanned_shows": 1, "healed_strms": 2, "submitted": [], "notes": []},
+            )
+            before_state = svc.status_snapshot()["state"]
+            before_prog = svc.status_snapshot()["progress"]
+            self.assertIn("已完成", before_state)
+
+            # 模拟 airing_turbo 执行中途调用 _report(phase="running")，然后无产出结束
+            def _silent_airing():
+                svc._report({"job": "daily", "phase": "running", "dry_run": False, "index": 1, "total": 1, "current": "冰之城墙"})
+                return {"ok": True, "dry_run": False, "trigger": "airing_turbo", "submitted": []}
+
+            svc._run_guarded("daily", _silent_airing)
+            after = svc.status_snapshot()
+            self.assertEqual(after["state"], before_state)
+            self.assertEqual(after["progress"], before_prog)
+
 
 if __name__ == "__main__":
     unittest.main()
