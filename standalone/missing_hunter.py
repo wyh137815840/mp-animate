@@ -465,7 +465,7 @@ def run_missing_hunter(
 
     show_map = {(s.keyword, int(s.season or 1)): s for s in shows}
     seen = service.store.load_seen()
-    job_cfg: JobConfig = service._build_job_config(season_caps=caps, max_submit=max_submit)
+    job_cfg: JobConfig = service._build_job_config(season_caps=caps, max_submit=max_submit, shows=shows)
     job_cfg.search.bounds_of = service.tmdb.bounds_factory(moment)
     submit_cap = max(1, int(max_submit or service.cfg.max_submit_per_run))
 

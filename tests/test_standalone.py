@@ -2214,6 +2214,128 @@ class DeadHashPrefilterAndLlmFallbackTest(unittest.TestCase):
             self.assertEqual(after["state"], before_state)
             self.assertEqual(after["progress"], before_prog)
 
+    def test_reverse_mega_season_tmdb_offsets_selection_and_organize_closed_loop(self):
+        """反向跨季全链路闭环（TMDB 单季大合集如 Re:0 S1=85 <- 字幕组 S02/S04）：
+        1. StandaloneTmdb.mega_season_offsets 精准解析 TMDB 官方 Seasons (type=6) 并忽略 Cours；
+        2. 选片阶段将 S02 01-25 折算为 S01E26..E50、S04E01 折算为 S01E67，且 S02E26 不重复叠加；
+        3. 整理阶段将 S02 整包与 S04 单集精准落盘至 Season 01 (E26..E28 / E85)，绝不建假 Season 02/04。
+        """
+        from datetime import datetime, timezone
+        from anime115.anime_dmhy import SearchOptions, Show, Torrent, select_one
+        from anime115.anime_jobs import Node, _decide_move
+        from standalone.tmdb import StandaloneTmdb
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store = StateStore(Path(tmp) / "tmdb.db")
+            tmdb = StandaloneTmdb(api_key="test-key", store=store)
+
+            def fake_get(path, query=None):
+                if path == "/3/tv/65942/episode_groups":
+                    return {
+                        "results": [
+                            {"id": "g_arc", "name": "Story Arc", "type": 5},
+                            {"id": "g_seasons", "name": "Seasons", "type": 6},
+                        ]
+                    }
+                if path == "/3/tv/episode_group/g_seasons":
+                    return {
+                        "groups": [
+                            {"order": 0, "name": "Specials", "episodes": [{"season_number": 0, "episode_number": 1}]},
+                            {"order": 1, "name": "Season 1", "episodes": [{"season_number": 1, "episode_number": i} for i in range(1, 26)]},
+                            {"order": 2, "name": "Season 2", "episodes": [{"season_number": 1, "episode_number": i} for i in range(26, 51)]},
+                            {"order": 3, "name": "Season 3", "episodes": [{"season_number": 1, "episode_number": i} for i in range(51, 67)]},
+                            {"order": 4, "name": "Season 4", "episodes": [{"season_number": 1, "episode_number": i} for i in range(67, 86)]},
+                        ]
+                    }
+                if path == "/3/tv/207784/episode_groups":
+                    return {"results": [{"id": "g_cours", "name": "Cours", "type": 6}]}
+                return None
+
+            tmdb._get = fake_get
+            # 1) Re:0 精准识别 4 季，迷宫饭 (Cours) 不误拆
+            self.assertEqual(tmdb.mega_season_offsets(65942), {1: (0, 25), 2: (25, 25), 3: (50, 16), 4: (66, 19)})
+            self.assertEqual(tmdb.mega_season_offsets(207784), {})
+
+            re0 = Show(keyword="Re：从零开始的异世界生活", aliases=["Re:Zero", "Re Zero"], season=1, tmdb_id=65942)
+            caps = {("Re：从零开始的异世界生活", 1): 85}
+            rev = tmdb.build_reverse_offsets([re0], caps)
+            self.assertEqual(rev[("Re：从零开始的异世界生活", 2)], (25, 25))
+            self.assertEqual(rev[("Re：从零开始的异世界生活", 4)], (66, 19))
+            tmdb.close()
+
+        # 2) 选片阶段双向折算 + 防双重叠加
+        now = datetime(2026, 12, 3, 12, 0, tzinfo=timezone.utc)
+        opts = SearchOptions(
+            resolution="1080",
+            require_sub=True,
+            allow_batch=True,
+            lookback_hours=100000,
+            bounds_of=lambda _s, sn: (85, 85) if sn == 1 else None,
+            season_caps=caps,
+            reverse_season_offsets=rev,
+        )
+        t_s2_pack = Torrent(
+            "[DBD-Raws] Re:Zero S02 - 01-25 [1080p 简繁外挂]",
+            "a" * 40,
+            "magnet:?xt=urn:btih:" + "a" * 40,
+            25 * 1024 ** 3,
+            now,
+        )
+        t_s4_ep1 = Torrent(
+            "[TSDM] Re:Zero 4th Season - 01 [1080p 简体]",
+            "b" * 40,
+            "magnet:?xt=urn:btih:" + "b" * 40,
+            600 * 1024 ** 2,
+            now,
+        )
+        t_s2_abs26 = Torrent(
+            "[KissSub] Re:Zero S02 - 26 [1080p CHS]",
+            "c" * 40,
+            "magnet:?xt=urn:btih:" + "c" * 40,
+            550 * 1024 ** 2,
+            now,
+        )
+        picks, _ = select_one(re0, [t_s2_pack, t_s4_ep1, t_s2_abs26], opts, now)
+        by_ih = {p.torrent.infohash: p for p in picks}
+        self.assertEqual((by_ih["a" * 40].season, by_ih["a" * 40].episode, by_ih["a" * 40].pack), (1, 26, (26, 50)))
+        self.assertEqual((by_ih["b" * 40].season, by_ih["b" * 40].episode), (1, 67))
+        self.assertEqual((by_ih["c" * 40].season, by_ih["c" * 40].episode), (1, 26))  # 26 不叠加成 51
+
+        # 3) 整理阶段：S02 整包 -> Season 01 E26..E28；S04 单集 E19 -> Season 01 E85
+        pack_dir = "[DBD-Raws][Re Zero kara Hajimeru Isekai Seikatsu S2][01-25]"
+        s2_files = [
+            Node(f"/in/{pack_dir}/[DBD-Raws][Re Zero kara Hajimeru Isekai Seikatsu S2][0{i}][1080P].mkv",
+                 f"[DBD-Raws][Re Zero kara Hajimeru Isekai Seikatsu S2][0{i}][1080P].mkv", False, 800 * 1024 ** 2)
+            for i in (1, 2, 3)
+        ]
+        d_pack = _decide_move(
+            {"infohash": "a" * 40, "show": "Re：从零开始的异世界生活", "season": 1, "episode": 0, "title": pack_dir},
+            s2_files,
+            "/动漫",
+            pack_dir,
+            caps,
+            reverse_offsets=rev,
+        )
+        self.assertEqual(d_pack["action"], "move")
+        self.assertEqual(d_pack["season"], 1)
+        self.assertTrue(d_pack["dest_dir"].endswith("/Season 01"))
+        self.assertEqual([it["episode"] for it in d_pack["items"]], [26, 27, 28])
+
+        s4_single = [
+            Node("/in/[Feibanyama] ReZERO S04E19 [1080p].mkv", "[Feibanyama] ReZERO S04E19 [1080p].mkv", False, 700 * 1024 ** 2)
+        ]
+        d_single = _decide_move(
+            {"infohash": "d" * 40, "show": "Re：从零开始的异世界生活", "season": 1, "episode": 85, "title": "[Feibanyama] ReZERO S04E19"},
+            s4_single,
+            "/动漫",
+            "",
+            caps,
+            reverse_offsets=rev,
+        )
+        self.assertEqual(d_single["action"], "move")
+        self.assertEqual((d_single["season"], d_single["episode"]), (1, 85))
+        self.assertTrue(d_single["dest_dir"].endswith("/Season 01"))
+
 
 if __name__ == "__main__":
     unittest.main()

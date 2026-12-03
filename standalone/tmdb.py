@@ -231,6 +231,101 @@ class StandaloneTmdb:
             return int(val[0]), int(val[1])
         return None
 
+    def mega_season_offsets(self, tmdb_id: int) -> dict[int, tuple[int, int]]:
+        """获取 TMDB 单季大合集番的官方分季偏移表：{fansub_season: (offset, count)}。
+
+        例如 Re:0 (65942) -> {1: (0, 25), 2: (25, 25), 3: (50, 16), 4: (66, 19)}；
+        租借女友 (96316) -> {1: (0, 12), 2: (12, 12), 3: (24, 12), 4: (36, 12), 5: (48, 12)}。
+        严格优先读取 TMDB 官方 episode_groups 的 `Seasons`（type=6），显式排除 `Cours`（半季），
+        按周缓存于 SQLite kv['tmdb_mega_offsets']，零手工维护、不误拆分半年番。
+        """
+        if not self.api_key or not tmdb_id:
+            return {}
+        week_key = datetime.now().strftime("%Y-W%W")
+        cache = (self.store.get_kv("tmdb_mega_offsets") if self.store else None) or {}
+        if not isinstance(cache, dict) or cache.get("week") != week_key:
+            cache = {"week": week_key, "shows": {}}
+        shows_map = cache.setdefault("shows", {})
+        key = str(int(tmdb_id))
+        if key not in shows_map:
+            computed: dict[str, list[int]] = {}
+            groups_payload = self._get(f"/3/tv/{int(tmdb_id)}/episode_groups")
+            candidates = (groups_payload or {}).get("results") or []
+            chosen_gid = ""
+            # 第一优先：type==6 且名称为 Seasons（非 Cours）
+            for g in candidates:
+                gname = str(g.get("name") or "").strip()
+                gtype = int(g.get("type") or 0)
+                low = gname.lower()
+                if "cour" in low:
+                    continue
+                if gtype == 6 and (low == "seasons" or "season" in low or "季" in gname):
+                    chosen_gid = str(g.get("id") or "")
+                    break
+            if chosen_gid:
+                detail = self._get(f"/3/tv/episode_group/{chosen_gid}")
+                raw_groups = (detail or {}).get("groups") or []
+                parsed_seasons: dict[int, tuple[int, int]] = {}
+                for gr in raw_groups:
+                    order = int(gr.get("order") or 0)
+                    gr_name = str(gr.get("name") or "").strip().lower()
+                    if order <= 0 or any(tok in gr_name for tok in ("special", "ova", "特典", "cour")):
+                        continue
+                    s1_eps = sorted(
+                        int(e.get("episode_number") or 0)
+                        for e in (gr.get("episodes") or [])
+                        if int(e.get("season_number") or 0) == 1 and int(e.get("episode_number") or 0) > 0
+                    )
+                    if s1_eps:
+                        parsed_seasons[order] = (s1_eps[0] - 1, len(s1_eps))
+                # 必须至少有 S1(offset=0) 和 S2 才视为有效反向单季大合集映射
+                if len(parsed_seasons) >= 2 and 1 in parsed_seasons and parsed_seasons[1][0] == 0:
+                    computed = {str(sn): [off, cnt] for sn, (off, cnt) in sorted(parsed_seasons.items())}
+            shows_map[key] = computed
+            if self.store:
+                self.store.set_kv("tmdb_mega_offsets", cache)
+        raw = shows_map.get(key) or {}
+        out: dict[int, tuple[int, int]] = {}
+        if isinstance(raw, dict):
+            for k, v in raw.items():
+                if isinstance(v, (list, tuple)) and len(v) >= 2:
+                    try:
+                        out[int(k)] = (int(v[0]), int(v[1]))
+                    except (TypeError, ValueError):
+                        continue
+        return out
+
+    def build_reverse_offsets(
+        self,
+        shows: list[Show],
+        season_caps: dict[tuple[str, int], int] | None = None,
+    ) -> dict[tuple[str, int], tuple[int, int]]:
+        """为所有 TMDB 单季大合集番（订阅 S1、总集数>=24、且未在 season_caps 拆分 S2）批量构建反向偏移表。"""
+        if not self.api_key or not shows:
+            return {}
+        caps = season_caps or {}
+        by_name: dict[str, dict[int, int]] = {}
+        for (name, sn), total in caps.items():
+            try:
+                by_name.setdefault(str(name), {})[int(sn)] = int(total)
+            except (TypeError, ValueError):
+                continue
+        result: dict[tuple[str, int], tuple[int, int]] = {}
+        for show in shows:
+            if int(getattr(show, "season", 1) or 1) != 1:
+                continue
+            tid = int(getattr(show, "tmdb_id", 0) or 0)
+            if not tid:
+                continue
+            sm = by_name.get(show.keyword, {})
+            if sm.get(1, 0) < 24 or 2 in sm:
+                continue
+            offsets = self.mega_season_offsets(tid)
+            for f_season, (off, cnt) in offsets.items():
+                if f_season >= 2 and off > 0 and cnt > 0:
+                    result[(show.keyword, f_season)] = (off, cnt)
+        return result
+
     def bounds_factory(self, moment: datetime | None = None):
         today: date = shanghai_today(moment)
         ids: dict[str, int] = {}

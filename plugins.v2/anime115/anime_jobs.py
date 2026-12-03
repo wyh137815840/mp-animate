@@ -357,6 +357,9 @@ class JobConfig:
     turbo_hashes: set[str] = field(default_factory=set)
     # 每季的集数上限：{(剧名, 季): 集数}。用来挡住跨季绝对集数写错集。
     season_caps: dict = field(default_factory=dict)
+    # 反向跨季偏移表（TMDB 单季大合集专用）：{(剧名, 字幕组季号): (偏移量, 该季集数)}
+    # 例如 {("Re：从零开始的异世界生活", 2): (25, 25)}，将 S02E01 折算入 Season 01 E26。
+    reverse_season_offsets: dict = field(default_factory=dict)
     # 可选低成本 LLM 兜底解析钩子（仅在正则无法识别时触发，默认 None 不影响原插件）
     llm_episode_parser: object = None
     llm_folder_matcher: object = None
@@ -844,6 +847,7 @@ def _organize_one(task, session, library, config, moves, offline=None, round_dea
         pack,
         config.season_caps,
         episode_parser=config.llm_episode_parser,
+        reverse_offsets=config.reverse_season_offsets,
     )
     decision["pack"] = pack
     if (decision.get("reason") == "没有视频" and confirmed and not files):
@@ -1651,19 +1655,20 @@ class _OwnedIndex:
         # 查库里已有之前先按订阅上限换算成真正的季集号：发布用绝对编号时
         # （第二季接着第一季往下写），不换算会重复提交库里已有的集。
         caps = getattr(self.config, "season_caps", None) or {}
+        rev = getattr(self.config, "reverse_season_offsets", None) or {}
         span = getattr(pick, "pack", None) or None
         if span and int(span[1]) > int(span[0]):
             # 整包：包里还缺集就还值得下，只看第一集会把整包误判成已有
             first_ep, last_ep = int(span[0]), int(span[1])
-            if raw_season > 0 and caps:
-                s1, ep1 = _resolve_episode(show_name, raw_season, raw_season, first_ep, caps)
-                s2, ep2 = _resolve_episode(show_name, raw_season, raw_season, last_ep, caps)
+            if raw_season > 0 and (caps or rev):
+                s1, ep1 = _resolve_episode(show_name, raw_season, raw_season, first_ep, caps, reverse_offsets=rev)
+                s2, ep2 = _resolve_episode(show_name, raw_season, raw_season, last_ep, caps, reverse_offsets=rev)
                 if s1 == s2 and ep2 >= ep1:
                     return self._pack_missing(pick, folders, s1, ep1, ep2)
             return self._pack_missing(pick, folders, season, first_ep, last_ep)
-        if season > 0 and episode > 0 and caps:
+        if season > 0 and episode > 0 and (caps or rev):
             season, episode = _resolve_episode(
-                show_name, season, season, episode, caps)
+                show_name, season, season, episode, caps, reverse_offsets=rev)
         if season <= 0 or episode <= 0:
             return None
         unknown = False
@@ -1782,9 +1787,10 @@ class _OwnedIndex:
                 if parsed is None:
                     continue
                 resolved_season, resolved_ep = parsed
-                if caps:
+                rev = getattr(self.config, "reverse_season_offsets", None) or {}
+                if caps or rev:
                     resolved_season, resolved_ep = _resolve_episode(
-                        show_stem, _content_season(check_name) or 0, season, parsed[1], caps
+                        show_stem, _content_season(check_name) or 0, season, parsed[1], caps, reverse_offsets=rev
                     )
                 if resolved_season == season and resolved_ep > 0:
                     episodes.add(resolved_ep)
@@ -2422,7 +2428,8 @@ def _main_videos(videos: list[Node]) -> list[Node]:
     return numbered
 
 
-def _videos_for_task(files: list[Node], task: dict, season_caps: dict = None) -> list[Node]:
+def _videos_for_task(files: list[Node], task: dict, season_caps: dict = None,
+                     reverse_offsets: dict = None) -> list[Node]:
     """这一包里只有一个正片就用它。多个正片时只留集数对得上的，不对跨包合并。"""
     # 只排除有明确花絮标记的文件；全部是花絮时也不能回退为正片。
     original = _real_videos(files)
@@ -2437,7 +2444,7 @@ def _videos_for_task(files: list[Node], task: dict, season_caps: dict = None) ->
         if parsed is None:
             return False
         resolved = _resolve_episode(show, _content_season(item.name) or 0, season,
-                                    parsed[1], season_caps or {})
+                                    parsed[1], season_caps or {}, reverse_offsets=reverse_offsets)
         return _same_episode(resolved, season, episode)
 
     if len(videos) <= 1:
@@ -2809,7 +2816,7 @@ def _path_season(node: Node) -> int | None:
 
 
 def _pack_items(videos: list[Node], task: dict, pack_name: str, files: list[Node],
-                season_caps: dict = None) -> list[dict]:
+                season_caps: dict = None, reverse_offsets: dict = None) -> list[dict]:
     """整包：按每个视频自己文件名里的集数，拆成一集一项。
 
     认不准就返回空列表，让上层按单集处理（宁可少收，不要收错）。
@@ -2844,9 +2851,13 @@ def _pack_items(videos: list[Node], task: dict, pack_name: str, files: list[Node
             # 否则发布用绝对编号的文件会被标成「第 3 季第 25 集」这种错号。
             resolved_season, episode = _resolve_episode(show, stated or 0,
                                                         path_season or fallback_season,
-                                                        episode, season_caps or {})
+                                                        episode, season_caps or {},
+                                                        reverse_offsets=reverse_offsets)
         else:
-            resolved_season = explicit if explicit is not None else fallback_season
+            resolved_season, episode = _resolve_episode(show, stated,
+                                                        explicit if explicit is not None else fallback_season,
+                                                        episode, season_caps or {},
+                                                        reverse_offsets=reverse_offsets)
         resolved_seasons.add(resolved_season)
         parsed_items.append((video, episode, explicit, resolved_season))
     # 同一包可能混入另一部作品（标题不同但编号相同），不能当正片多版本。
@@ -2997,13 +3008,36 @@ def _absolute_season(show: str, episode: int, caps: dict) -> tuple[int, int] | N
     return None
 
 
-def _resolve_episode(show: str, stated_season: int, fallback_season: int,
-                     episode: int, caps: dict) -> tuple[int, int]:
-    """确定文件属于第几季第几集。
+def _lookup_reverse_offset(reverse_offsets: dict, show: str, season: int) -> tuple[int, int] | None:
+    """在反向单季大合集偏移表中查找 (offset, count)。"""
+    if not reverse_offsets or not show or season < 2:
+        return None
+    val = reverse_offsets.get((show, season))
+    if val is None:
+        for (name, sn), entry in reverse_offsets.items():
+            try:
+                if int(sn) == season and (name == show or _same_show_prefix(str(name), show)):
+                    val = entry
+                    break
+            except (TypeError, ValueError):
+                continue
+    if isinstance(val, (list, tuple)) and len(val) >= 2:
+        try:
+            off, cnt = int(val[0]), int(val[1])
+            if off > 0 and cnt > 0:
+                return (off, cnt)
+        except (TypeError, ValueError):
+            return None
+    return None
 
-    文件自己写的季集数在订阅上限之内就按它来；超出上限、而文件写的是第 1 季或
-    没写季时，按「整部剧连着数」的写法换算（发布组接着上一季的集数往下写，
-    两季的剧第二季写成 S01E13）。换算不出来保留原样，让上层按「集数对不上」处理。
+
+def _resolve_episode(show: str, stated_season: int, fallback_season: int,
+                     episode: int, caps: dict, reverse_offsets: dict = None) -> tuple[int, int]:
+    """确定文件属于第几季第几集（正向绝对集号 -> 多季 + 反向单季大合集 -> Season 01）。
+
+    1. 正向：文件写第 1 季或没写季、且集数超出 S1 上限时，按 season_caps 换算到目标季；
+    2. 反向：TMDB 单季大合集（如 Re:0 S1=85）遇到文件写 S02/S03/S04 且 season_caps 未拆分该季时，
+       按 TMDB 官方 Seasons 偏移表折算回 Season 01 绝对集号（防双重叠加）。
     """
     if episode <= 0:
         return (stated_season or fallback_season, episode)
@@ -3016,7 +3050,23 @@ def _resolve_episode(show: str, stated_season: int, fallback_season: int,
             resolved = _absolute_season(show, episode, caps)
             if resolved:
                 return resolved
+        elif stated_season >= 2 and stated_season not in mapping and reverse_offsets:
+            rev = _lookup_reverse_offset(reverse_offsets, show, stated_season)
+            if rev is not None:
+                off, cnt = rev
+                if 1 <= episode <= cnt:
+                    return (1, off + episode)
+                if off < episode <= off + cnt:
+                    return (1, episode)
         return (stated_season, episode)
+    if fallback_season >= 2 and fallback_season not in mapping and reverse_offsets:
+        rev = _lookup_reverse_offset(reverse_offsets, show, fallback_season)
+        if rev is not None:
+            off, cnt = rev
+            if 1 <= episode <= cnt:
+                return (1, off + episode)
+            if off < episode <= off + cnt:
+                return (1, episode)
     size = mapping.get(fallback_season)
     if size and episode <= size:
         return (fallback_season, episode)
@@ -3027,7 +3077,7 @@ def _resolve_episode(show: str, stated_season: int, fallback_season: int,
 
 
 def _decide_move(task: dict, files: list[Node], library: str, pack_name: str = "",
-                 season_caps: dict = None, episode_parser=None) -> dict:
+                 season_caps: dict = None, episode_parser=None, reverse_offsets: dict = None) -> dict:
     # 整包优先：包里多集时按每集自己的集数拆开入库。
     all_videos = [
         item for item in _real_videos(files)
@@ -3035,7 +3085,7 @@ def _decide_move(task: dict, files: list[Node], library: str, pack_name: str = "
     ]
     all_videos = _main_videos(all_videos)
     if len(all_videos) > 1:
-        items = _pack_items(all_videos, task, pack_name, files, season_caps)
+        items = _pack_items(all_videos, task, pack_name, files, season_caps, reverse_offsets=reverse_offsets)
         if items:
             show = safe_dir_name(task.get("show") or "unknown")
             season = items[0]["season"]
@@ -3096,7 +3146,7 @@ def _decide_move(task: dict, files: list[Node], library: str, pack_name: str = "
                 "items": items,
                 "pack_episodes": len(items),
             }
-    videos = _videos_for_task(files, task, season_caps)
+    videos = _videos_for_task(files, task, season_caps, reverse_offsets=reverse_offsets)
     if not videos:
         present = [item for item in files if _is_video_file(item)]
         reason = "没有视频" if not present else "集数对不上"
@@ -3123,10 +3173,14 @@ def _decide_move(task: dict, files: list[Node], library: str, pack_name: str = "
         return {"action": "leave", "reason": "uncertain", "task": task.get("infohash"), "nodes": []}
     season, episode = parsed
     if from_file:
-        # 整部剧连着数时（第二季写成 S01E13），按各季集数换算它属于哪一季第几集
+        # 整部剧连着数（正向）或 TMDB 单季大合集分季写（反向），均按上限/偏移表统一换算
         season, episode = _resolve_episode(str(task.get("show") or ""),
                                             _content_season(video.name) or 0, task_season,
-                                            episode, season_caps or {})
+                                            episode, season_caps or {}, reverse_offsets=reverse_offsets)
+    elif reverse_offsets:
+        season, episode = _resolve_episode(str(task.get("show") or ""),
+                                            season, task_season,
+                                            episode, season_caps or {}, reverse_offsets=reverse_offsets)
     if season <= 0 or episode <= 0:
         return {"action": "leave", "reason": "uncertain", "task": task.get("infohash"), "nodes": []}
     cap = _season_cap(season_caps or {}, str(task.get("show") or ""), season)
@@ -3496,7 +3550,14 @@ def _split_nested_pack(session, show: Node, season_dir: Node, nested: Node, vide
     season = _season_dir_number(season_dir.name)
     matched_year = _SHOW_YEAR.match((show.name or "").strip())
     show_stem = matched_year.group(1).strip() if matched_year else (show.name or "").strip()
-    items = _pack_items(videos, {"show": show_stem, "season": season, "title": nested.name}, nested.name, files, config.season_caps)
+    items = _pack_items(
+        videos,
+        {"show": show_stem, "season": season, "title": nested.name},
+        nested.name,
+        files,
+        config.season_caps,
+        reverse_offsets=config.reverse_season_offsets,
+    )
     if not items:
         return None
     decision = {

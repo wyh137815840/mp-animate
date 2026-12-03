@@ -173,6 +173,8 @@ class AnimeService:
         max_submit: int | None = None,
         organize_backoff: bool | None = None,
         turbo_hashes: set[str] | None = None,
+        shows: list[Show] | None = None,
+        reverse_offsets: dict | None = None,
     ) -> JobConfig:
         prefer = [s.strip() for s in self.cfg.fansub_prefer.split(",") if s.strip()]
         roots = [
@@ -182,6 +184,13 @@ class AnimeService:
         ]
         # 与 AV 仓库一致：按 strm_use_lan 选择写入模板，strm_for 固定传 public 让 anime_jobs 直接使用该模板
         chosen_template = choose_strm_template(self.cfg.play_base, self.cfg.play_base_lan, self.cfg.strm_use_lan)
+        rev_map = reverse_offsets
+        if rev_map is None and shows and season_caps and self.tmdb.api_key:
+            try:
+                rev_map = self.tmdb.build_reverse_offsets(shows, season_caps)
+            except Exception:
+                rev_map = {}
+        rev_map = rev_map or {}
         return JobConfig(
             dry_run=self.cfg.dry_run,
             storage="cookie",
@@ -201,6 +210,7 @@ class AnimeService:
                 max_pack_gb=self.cfg.max_pack_gb,
                 fansub_prefer=prefer,
                 season_caps=season_caps or {},
+                reverse_season_offsets=rev_map,
             ),
             offline_gap_seconds=self.cfg.offline_gap_seconds,
             max_submit_per_run=max_submit or self.cfg.max_submit_per_run,
@@ -216,6 +226,7 @@ class AnimeService:
             organize_backoff=self.cfg.organize_backoff if organize_backoff is None else organize_backoff,
             turbo_hashes=set(turbo_hashes or ()),
             season_caps=season_caps or {},
+            reverse_season_offsets=rev_map,
             llm_episode_parser=self.llm_parser.parse_episode_filename if self.llm_parser.configured else None,
             llm_folder_matcher=self.llm_parser.match_existing_folder if self.llm_parser.configured else None,
         )
@@ -348,7 +359,7 @@ class AnimeService:
                 return {"ok": True, "dry_run": self.cfg.dry_run, "picks": [], "submitted": [], "notes": skipped_notes or [], "trigger": trigger}
             seen = self.store.load_seen()
             moment = datetime.now().astimezone()
-            job_cfg = self._build_job_config(season_caps=season_caps)
+            job_cfg = self._build_job_config(season_caps=season_caps, shows=shows)
             job_cfg.search.bounds_of = self.tmdb.bounds_factory(moment)
             session = self._session()
             try:
@@ -424,7 +435,7 @@ class AnimeService:
         def _exec() -> dict:
             tasks = self.store.load_tasks(active_only=False)
             seen = self.store.load_seen()
-            _, _, caps, _ = self.watcher.load_all(self.cfg.watchlist, self._merged_cap_overrides())
+            shows, _, caps, _ = self.watcher.load_all(self.cfg.watchlist, self._merged_cap_overrides())
             in_turbo = time.monotonic() < self._turbo_until
             if not in_turbo and self._turbo_hashes:
                 self._turbo_hashes.clear()
@@ -432,12 +443,14 @@ class AnimeService:
                 # 精确豁免本窗口内刚提交的新任务，老卡死任务继续遵守各自退避时间戳
                 job_cfg = self._build_job_config(
                     season_caps=caps,
+                    shows=shows,
                     organize_backoff=self.cfg.organize_backoff,
                     turbo_hashes=self._turbo_hashes,
                 )
             else:
                 job_cfg = self._build_job_config(
                     season_caps=caps,
+                    shows=shows,
                     organize_backoff=False if in_turbo else self.cfg.organize_backoff,
                 )
             session = self._session()

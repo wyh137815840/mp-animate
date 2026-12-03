@@ -129,6 +129,7 @@ class SearchOptions:
     fansub_prefer: list[str] = field(default_factory=list)
     bounds_of: Callable[[Show, int], tuple[int, int | None] | None] | None = None
     season_caps: dict[tuple[str, int], int] = field(default_factory=dict)
+    reverse_season_offsets: dict[tuple[str, int], tuple[int, int]] = field(default_factory=dict)
 
 
 @dataclass
@@ -289,6 +290,8 @@ def select_one(
                         r_season, r_ep = _resolve_absolute_episode(show, 1, head, options)
                         if r_season != 1:
                             season, head = r_season, r_ep
+                    elif stated and stated >= 2 and head:
+                        season, head = _resolve_reverse_season(show, season, head, options)
                     if _season_mismatch(show, season, options):
                         notes.append({"show": show.keyword, "title": torrent.title, "reason": "季数不对"})
                         continue
@@ -332,6 +335,11 @@ def select_one(
                 r_s2, r_e2 = _resolve_absolute_episode(show, season, second, options)
                 if r_s1 == r_s2 and r_s1 != season:
                     season, first, second = r_s1, r_e1, r_e2
+            elif season >= 2 and first > 0 and second >= first:
+                r_s1, r_e1 = _resolve_reverse_season(show, season, first, options)
+                r_s2, r_e2 = _resolve_reverse_season(show, season, second, options)
+                if r_s1 == 1 and r_s2 == 1 and r_e2 >= r_e1:
+                    season, first, second = 1, r_e1, r_e2
             if _season_mismatch(show, season, options):
                 notes.append({"show": show.keyword, "title": torrent.title, "reason": "季数不对"})
                 continue
@@ -352,6 +360,8 @@ def select_one(
         season, episode = parsed
         if season == 1 and episode > 0:
             season, episode = _resolve_absolute_episode(show, season, episode, options)
+        elif season >= 2 and episode > 0:
+            season, episode = _resolve_reverse_season(show, season, episode, options)
         if _season_mismatch(show, season, options):
             notes.append({"show": show.keyword, "title": torrent.title, "reason": "季数不对"})
             continue
@@ -510,6 +520,37 @@ def _resolve_absolute_episode(show: Show, season: int, episode: int, options: Se
             return sn, episode - total
         total += size
         expected += 1
+    return season, episode
+
+
+def _resolve_reverse_season(show: Show, season: int, episode: int, options: SearchOptions) -> tuple[int, int]:
+    """反向跨季折算：TMDB 单季大合集（订阅 S1）遇到字幕组标 S02/S03/S04 的种子时，
+    按 TMDB 官方 Seasons 偏移表折算回 Season 01 绝对集号，杜绝双重叠加。
+
+    例：Re:0 S2=(offset=25, count=25)：
+    - `S02E01`（1<=1<=25）-> `(1, 26)`
+    - `S02E26`（25<26<=50，字幕组已写绝对集号）-> `(1, 26)`（绝不错误叠加成 51）
+    """
+    if int(show.season or 0) != 1 or season < 2 or episode <= 0 or not options.reverse_season_offsets:
+        return season, episode
+    if options.season_caps and season in _show_season_caps(show, options.season_caps):
+        return season, episode
+    entry = options.reverse_season_offsets.get((show.keyword, season))
+    if entry is None:
+        folded = {n.strip().casefold() for n in [show.keyword, *(show.aliases or ())] if n and n.strip()}
+        for (name, sn), val in options.reverse_season_offsets.items():
+            if int(sn) == season and str(name or "").strip().casefold() in folded:
+                entry = val
+                break
+    if not entry or len(entry) < 2:
+        return season, episode
+    offset, count = int(entry[0]), int(entry[1])
+    if offset <= 0 or count <= 0:
+        return season, episode
+    if 1 <= episode <= count:
+        return 1, offset + episode
+    if offset < episode <= offset + count:
+        return 1, episode
     return season, episode
 
 

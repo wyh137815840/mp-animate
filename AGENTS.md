@@ -126,9 +126,9 @@ python -m unittest discover -s tests
 5. **抢更跨季（M2）**：airing 抢更用 TMDB 原始季集，跨季合并/绝对集号须经 `_resolve_episode`+`season_caps` 换算后再比對 `seen_episodes` 键，否则漏抢或重复搜。
 6. **缓存失效对称（L1）**：`_CachedOrganizeSession.ensure_dir` 须同时失效自身与父级目录缓存（与 `move` 一致）。
 7. **测试环境**：DSH 工作区 python3.11 无 p115client 且 httpx 旧（`proxy=` 参数需 httpx≥0.27）；跑测试用 `/workspace/anime115-standalone/.audit-venv`（httpx 0.29）或 worker 容器（python3.12）。
-8. **双向跨季编号兼容（选片 + 整理全链路闭环）**：
-   - 正向（MP 分季订阅、字幕组用绝对集号连着数，如《我推的孩子》S1=11/S2=13 发片写 `12-24` 或 `[15]`）：**选片阶段**由 `anime_dmhy._resolve_absolute_episode` + `SearchOptions.season_caps` 换算为 `S02E01-E13` / `S02E04`，**整理阶段**由 `anime_jobs._resolve_episode` + `season_caps` 换算入库；
-   - 反向（TMDB 单季大合集、字幕组分季编号，如《Re:0》S1=85、《租借女友》S1=60、《更衣人偶》S1=24，TMDB 不存在 S2/S3 且 `season_caps` 未拆分该季）：由 `anime_dmhy._season_mismatch` 在确认 `show.season == 1`、`season not in season_caps`、`bounds_of(show, 1)[0] >= 24` 且 `bounds_of(show, season) is None` 时放行 S2+ 种子，绝不误伤正常分季番。
+8. **双向跨季编号兼容（选片 + 整理四象限 100% 闭环）**：
+   - **正向**（MP 分季订阅、字幕组用绝对集号连着数，如《我推的孩子》S1=11/S2=13 发片写 `12-24` 或 `[15]`）：**选片阶段**由 `anime_dmhy._resolve_absolute_episode` + `SearchOptions.season_caps` 换算为 `S02E01-E13` / `S02E04`，**整理阶段**由 `anime_jobs._resolve_episode` + `season_caps` 换算入库；
+   - **反向**（TMDB 单季大合集、字幕组分季编号，如《Re:0》S1=85、《租借女友》S1=60、《更衣人偶》S1=24、《我心里危险的东西》S1=25，TMDB 不存在 S2/S3 且 `season_caps` 未拆分该季）：由 `StandaloneTmdb.mega_season_offsets` 读取 TMDB 官方 `episode_groups` 的 `Seasons`（type=6，排除 `Cours` 半季）自动生成 `reverse_season_offsets`；**选片阶段**（`anime_dmhy._resolve_reverse_season`）与**整理阶段**（`anime_jobs._resolve_episode`）统一把 `S02E01` / `S04E01` 精准折算回 `Season 01` 绝对集号（如 `S01E26` / `S01E67`，且防 `S02E26` 双重叠加），绝不建假 `Season 02/04` 目录，也不误伤正常分季番。
 9. **正片准入门槛**：禁止用大体积阈值（如 150MB）充当正片判定，统一采用「语义黑名单（音乐/OST/PV/CM/广告）+ 外语字幕黑名单 + 15MB 物理防伪底线 + 整理阶段视频白名单」四维准入。
 10. **云端到地自愈（`missing_hunter` 第 0 层）**：在 5 源搜片前优先扫描 115 `/动漫` 对应番剧的 `Season XX`（含最大深度 3 的未展平合集子目录，跳过 PV/特典/Scans/Fonts），对「115 已有但本地缺 `.strm`」的正片自动补生成标准 `.strm` 与简体优先伴随外挂字幕（绝不覆盖已有文件）并刷新 Emby，彻底消除“115库里已有这一集”导致的假缺集死循环。
 11. **欧美 Scene/BDRip 点分隔整季包拆包**：`_pack_series_labels` 必须提取 `SxxExx` 之前的点/下划线归一化剧名前缀（如 `Mob.Psycho.100.S01E01.REPACK.1080p.BluRay.x265-Legion.mkv` → `Mob Psycho 100`），避免无括号的技术参数粘连在剧名上导致 `_pack_items` 误拒并回退报错 `不止一个视频`。
